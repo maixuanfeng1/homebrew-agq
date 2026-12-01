@@ -14,6 +14,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Callable, Mapping, TypeVar
 
+from .i18n import t
 from .quota import (
     Credits,
     TerminalScreen,
@@ -31,7 +32,88 @@ class QueryError(Exception):
     """The Antigravity CLI did not return usable account data."""
 
 
+class QueryCancelled(QueryError):
+    """The query was cancelled due to a termination signal or user interrupt."""
+
+
 _MAX_PRINT_OUTPUT_BYTES = 2 * 1024 * 1024
+
+
+class _ManagedProcess:
+    def __init__(self, process: subprocess.Popen) -> None:
+        self.process = process
+        self.lock = threading.Lock()
+        self.reaped = False
+
+
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[_ManagedProcess] = set()
+
+
+def _is_cancelled(cancel_event: threading.Event | None) -> bool:
+    return cancel_event is not None and cancel_event.is_set()
+
+
+def _sleep_cancelable(seconds: float, cancel_event: threading.Event | None, *, lang: str = "en") -> None:
+    if cancel_event is None:
+        time.sleep(seconds)
+        return
+    if cancel_event.wait(seconds):
+        raise QueryCancelled(t("err_cancelled", lang))
+
+
+def _register_process(
+    process: subprocess.Popen,
+    cancel_event: threading.Event | None = None,
+    *,
+    lang: str = "en",
+) -> _ManagedProcess:
+    managed = _ManagedProcess(process)
+    cancelled = False
+    with _ACTIVE_PROCS_LOCK:
+        if _is_cancelled(cancel_event):
+            cancelled = True
+        else:
+            _ACTIVE_PROCS.add(managed)
+    if cancelled:
+        _terminate_and_reap(managed, grace=0.2)
+        raise QueryCancelled(t("err_cancelled", lang))
+    return managed
+
+
+def _unregister_process(managed: _ManagedProcess) -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.discard(managed)
+
+
+def _signal_managed_nonblocking(managed: _ManagedProcess) -> None:
+    """Send an immediate termination signal without reaping (reaping stays with the owner thread)."""
+    with managed.lock:
+        if managed.reaped:
+            return
+        process = managed.process
+        if os.name == "nt":
+            if process.poll() is None:
+                with suppress(OSError):
+                    process.terminate()
+            return
+        pgid = process.pid
+        if process.poll() is None or _process_group_alive(pgid):
+            with suppress(ProcessLookupError):
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except PermissionError:
+                    if process.poll() is None:
+                        with suppress(OSError):
+                            process.terminate()
+
+
+def terminate_active_processes(*, grace: float = 0.25) -> None:
+    """Signal all active agy subprocess groups to exit promptly; owners reap their own children."""
+    with _ACTIVE_PROCS_LOCK:
+        snapshot = list(_ACTIVE_PROCS)
+    for managed in snapshot:
+        _signal_managed_nonblocking(managed)
 
 
 def _is_absolute_windows_dir(entry: str) -> bool:
@@ -72,17 +154,21 @@ def _find_agy_posix(env: Mapping[str, str], home: Path) -> str | None:
     return None
 
 
-def find_agy() -> str:
+def find_agy(lang: str = "en") -> str:
     if os.name == "nt":
         found = _find_agy_windows(os.environ, Path.home())
     else:
         found = _find_agy_posix(os.environ, Path.home())
     if found:
         return found
-    raise QueryError("Could not find agy. Install the official Antigravity CLI and add it to PATH.")
+    raise QueryError(t("err_no_agy", lang))
 
 
-def agy_environment(proxy: str | None, direct: bool) -> dict[str, str]:
+def agy_environment(
+    proxy: str | None,
+    direct: bool,
+    extra_env: dict[str, str] | None = None,
+) -> dict[str, str]:
     env = os.environ.copy()
     if proxy or direct:
         for key in list(env):
@@ -91,6 +177,8 @@ def agy_environment(proxy: str | None, direct: bool) -> dict[str, str]:
     if proxy:
         env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy, http_proxy=proxy, https_proxy=proxy)
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    if extra_env:
+        env.update(extra_env)
     return env
 
 
@@ -101,29 +189,61 @@ def query(
     *,
     interactive: bool,
     include_credits: bool,
+    lang: str = "en",
+    cancel_event: threading.Event | None = None,
 ) -> tuple[Usage, Credits | None]:
+    if _is_cancelled(cancel_event):
+        raise QueryCancelled(t("err_cancelled", lang))
     # Only trust the empty directory agq created for this session.
-    settings = {"trustedWorkspaces": [str(workspace)], "disableSlashCommands": False}
+    trusted = list(dict.fromkeys([str(workspace), str(workspace.resolve())]))
+    settings = {"trustedWorkspaces": trusted, "disableSlashCommands": False}
     arguments = [executable, "--settings", json.dumps(settings)]
     if interactive:
-        return _query_terminal(arguments, workspace, env, include_credits)
+        return _query_terminal(
+            arguments,
+            workspace,
+            env,
+            include_credits,
+            lang=lang,
+            cancel_event=cancel_event,
+        )
 
-    usage_data, usage_text = _print_command(arguments, workspace, env, "/usage")
+    usage_data, usage_text = _print_command(
+        arguments,
+        workspace,
+        env,
+        "/usage",
+        lang=lang,
+        cancel_event=cancel_event,
+    )
     usage = usage_from_json(usage_data) or usage_from_panel(usage_text)
     if usage is None:
-        raise QueryError("Could not read quota data from agy /usage. Check /usage in agy.")
+        raise QueryError(t("err_no_usage_json", lang))
     if not usage.account and isinstance(usage_data.get("account"), str):
         usage.account = _label(usage_data["account"]) or None
 
     credits = None
-    if include_credits:
-        with suppress(QueryError):
-            credits_data, credits_text = _print_command(arguments, workspace, env, "/credits")
+    if include_credits and not _is_cancelled(cancel_event):
+        try:
+            credits_data, credits_text = _print_command(
+                arguments,
+                workspace,
+                env,
+                "/credits",
+                lang=lang,
+                cancel_event=cancel_event,
+            )
             credits = credits_from_json(credits_data) or credits_from_panel(credits_text)
+        except QueryCancelled:
+            raise
+        except QueryError:
+            credits = None
+    if _is_cancelled(cancel_event):
+        raise QueryCancelled(t("err_cancelled", lang))
     return usage, credits
 
 
-def _print_error(command: str, diagnostics: str, error_code: str | None = None) -> QueryError:
+def _print_error(command: str, diagnostics: str, error_code: str | None = None, *, lang: str = "en") -> QueryError:
     combined = f"{error_code or ''} {diagnostics}".lower()
     if any(
         word in combined
@@ -144,17 +264,17 @@ def _print_error(command: str, diagnostics: str, error_code: str | None = None) 
             "network",
         )
     ):
-        detail = "could not connect. Check the network and proxy settings."
+        key = "err_network"
     elif any(word in combined for word in ("eligibility", "not eligible", "not currently available")):
-        detail = "reported an eligibility check error. Check account access in agy."
+        key = "err_eligibility"
     elif any(
         word in combined
         for word in ("login", "sign in", "authenticate", "unauthenticated", "unauthorized", "oauth")
     ):
-        detail = "could not authenticate. Open agy and complete sign-in."
+        key = "err_auth"
     else:
-        detail = "failed. Open agy to check the command and the installed CLI version."
-    return QueryError(f"agy {command} {detail}")
+        key = "err_failed"
+    return QueryError(t(key, lang, command=command))
 
 
 def _process_group_alive(pgid: int) -> bool:
@@ -167,6 +287,21 @@ def _process_group_alive(pgid: int) -> bool:
     return True
 
 
+def _kill_windows_tree(pid: int) -> None:
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    taskkill = Path(system_root) / "System32" / "taskkill.exe"
+    if not taskkill.is_file():
+        return
+    with suppress(OSError, subprocess.TimeoutExpired):
+        subprocess.run(
+            [str(taskkill), "/F", "/T", "/PID", str(pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            check=False,
+        )
+
+
 def _terminate_process_group(process: subprocess.Popen, *, grace: float = 0.35) -> None:
     if os.name == "nt":
         if process.poll() is None:
@@ -175,6 +310,7 @@ def _terminate_process_group(process: subprocess.Popen, *, grace: float = 0.35) 
             try:
                 process.wait(timeout=grace)
             except subprocess.TimeoutExpired:
+                _kill_windows_tree(process.pid)
                 with suppress(OSError):
                     process.kill()
                 with suppress(subprocess.TimeoutExpired, OSError):
@@ -182,31 +318,45 @@ def _terminate_process_group(process: subprocess.Popen, *, grace: float = 0.35) 
         return
 
     pgid = process.pid
-    with suppress(ProcessLookupError):
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except PermissionError:
-            if process.poll() is None:
-                with suppress(OSError):
-                    process.terminate()
-
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        if process.poll() is not None and not _process_group_alive(pgid):
-            return
-        time.sleep(0.02)
-
+    # Only signal the process group while the child is still running or descendants remain.
     if process.poll() is None or _process_group_alive(pgid):
         with suppress(ProcessLookupError):
             try:
-                os.killpg(pgid, signal.SIGKILL)
+                os.killpg(pgid, signal.SIGTERM)
             except PermissionError:
                 if process.poll() is None:
                     with suppress(OSError):
-                        process.kill()
+                        process.terminate()
+
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline:
+            if process.poll() is not None and not _process_group_alive(pgid):
+                return
+            time.sleep(0.02)
+
+        if process.poll() is None or _process_group_alive(pgid):
+            with suppress(ProcessLookupError):
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except PermissionError:
+                    if process.poll() is None:
+                        with suppress(OSError):
+                            process.kill()
     if process.poll() is None:
         with suppress(subprocess.TimeoutExpired, OSError):
             process.wait(timeout=1.0)
+
+
+def _terminate_and_reap(managed: _ManagedProcess, *, grace: float = 0.35) -> None:
+    """Single-owner termination & reaping: unregisters first, then terminates under lock."""
+    _unregister_process(managed)
+    with managed.lock:
+        if managed.reaped:
+            return
+        try:
+            _terminate_process_group(managed.process, grace=grace)
+        finally:
+            managed.reaped = True
 
 
 def _run_print_subprocess(
@@ -217,19 +367,30 @@ def _run_print_subprocess(
     *,
     timeout: float = 20.0,
     max_bytes: int = _MAX_PRINT_OUTPUT_BYTES,
+    lang: str = "en",
+    cancel_event: threading.Event | None = None,
 ) -> tuple[int, str, str]:
+    if _is_cancelled(cancel_event):
+        raise QueryCancelled(t("err_cancelled", lang))
+
+    popen_kwargs: dict = {
+        "cwd": workspace,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
     try:
-        process = subprocess.Popen(
-            cmd,
-            cwd=workspace,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=(os.name != "nt"),
-        )
+        process = subprocess.Popen(cmd, **popen_kwargs)
     except OSError:
-        raise QueryError("Could not start the Antigravity CLI.") from None
+        raise QueryError(t("err_start", lang)) from None
+
+    managed = _register_process(process, cancel_event=cancel_event, lang=lang)
 
     stdout_buf = bytearray()
     stderr_buf = bytearray()
@@ -254,16 +415,22 @@ def _run_print_subprocess(
             with suppress(OSError):
                 stream.close()
 
-    assert process.stdout is not None and process.stderr is not None
-    out_thread = threading.Thread(target=_drain, args=(process.stdout, stdout_buf), daemon=True)
-    err_thread = threading.Thread(target=_drain, args=(process.stderr, stderr_buf), daemon=True)
-    out_thread.start()
-    err_thread.start()
-
     timed_out = False
+    cancelled = False
+    out_thread: threading.Thread | None = None
+    err_thread: threading.Thread | None = None
     try:
+        assert process.stdout is not None and process.stderr is not None
+        out_thread = threading.Thread(target=_drain, args=(process.stdout, stdout_buf), daemon=True)
+        err_thread = threading.Thread(target=_drain, args=(process.stderr, stderr_buf), daemon=True)
+        out_thread.start()
+        err_thread.start()
+
         deadline = time.monotonic() + timeout
         while True:
+            if _is_cancelled(cancel_event):
+                cancelled = True
+                break
             if overflow.is_set():
                 break
             if process.poll() is not None:
@@ -272,16 +439,26 @@ def _run_print_subprocess(
             if remaining <= 0:
                 timed_out = True
                 break
-            time.sleep(min(0.02, remaining))
+            step = min(0.02, remaining)
+            if cancel_event is not None:
+                if cancel_event.wait(step):
+                    cancelled = True
+                    break
+            else:
+                time.sleep(step)
     finally:
-        _terminate_process_group(process)
-        out_thread.join(timeout=1.0)
-        err_thread.join(timeout=1.0)
+        _terminate_and_reap(managed)
+        if out_thread is not None:
+            out_thread.join(timeout=1.0)
+        if err_thread is not None:
+            err_thread.join(timeout=1.0)
 
+    if cancelled:
+        raise QueryCancelled(t("err_cancelled", lang))
     if timed_out:
-        raise QueryError(f"agy {command} timed out after {int(timeout)} seconds.")
+        raise QueryError(t("err_timeout", lang, command=command, seconds=int(timeout)))
     if overflow.is_set():
-        raise QueryError(f"agy {command} returned too much output.")
+        raise QueryError(t("err_overflow", lang, command=command))
     return (
         process.returncode if process.returncode is not None else 1,
         stdout_buf.decode("utf-8", errors="replace"),
@@ -289,11 +466,11 @@ def _run_print_subprocess(
     )
 
 
-def _extract_json_envelope(stdout: str, command: str) -> dict:
+def _extract_json_envelope(stdout: str, command: str, *, lang: str = "en") -> dict:
     try:
         envelope = json.loads(stdout)
     except RecursionError:
-        raise QueryError(f"agy {command} did not return a JSON command result.") from None
+        raise QueryError(t("err_not_json", lang, command=command)) from None
     except ValueError:
         decoder = json.JSONDecoder()
         candidates: list[dict] = []
@@ -311,25 +488,33 @@ def _extract_json_envelope(stdout: str, command: str) -> dict:
                         candidates.append(parsed)
             offset += len(line)
         if len(candidates) != 1:
-            raise QueryError(f"agy {command} did not return a JSON command result.") from None
+            raise QueryError(t("err_not_json", lang, command=command)) from None
         envelope = candidates[0]
     if not isinstance(envelope, dict):
-        raise QueryError(f"agy {command} did not return a JSON command result.")
+        raise QueryError(t("err_not_json", lang, command=command))
     return envelope
 
 
 def _print_command(
-    arguments: list[str], workspace: Path, env: dict[str, str], command: str
+    arguments: list[str],
+    workspace: Path,
+    env: dict[str, str],
+    command: str,
+    *,
+    lang: str = "en",
+    cancel_event: threading.Event | None = None,
 ) -> tuple[dict, str]:
     returncode, stdout, stderr = _run_print_subprocess(
         [*arguments, "-p", command, "--output-format", "json"],
         workspace,
         env,
         command,
+        lang=lang,
+        cancel_event=cancel_event,
     )
     if returncode:
-        raise _print_error(command, stderr + "\n" + stdout)
-    envelope = _extract_json_envelope(stdout, command)
+        raise _print_error(command, stderr + "\n" + stdout, lang=lang)
+    envelope = _extract_json_envelope(stdout, command, lang=lang)
     if envelope.get("status") not in ("SUCCESS", "OK"):
         error_field = envelope.get("error", "")
         error_code = envelope.get("error_code") or envelope.get("error_type")
@@ -339,7 +524,7 @@ def _print_command(
         else:
             error_text = str(error_field)
         diagnostics = error_text if (error_text or error_code) else stderr
-        raise _print_error(command, diagnostics, error_code=str(error_code or ""))
+        raise _print_error(command, diagnostics, error_code=str(error_code or ""), lang=lang)
 
     metadata = envelope.get("command")
     turns = envelope.get("num_turns")
@@ -349,7 +534,7 @@ def _print_command(
     else:
         identifies_command = isinstance(metadata, dict) and metadata.get("name") == command
     if not identifies_command or ("num_turns" in envelope and not zero_turns):
-        raise QueryError(f"agy {command} did not return a built-in command result.")
+        raise QueryError(t("err_not_builtin", lang, command=command))
 
     raw_data = metadata.get("data") if isinstance(metadata, dict) else None
     data = raw_data if isinstance(raw_data, dict) else {}
@@ -360,33 +545,49 @@ def _print_command(
 
 
 @contextmanager
-def _pty_session(arguments: list[str], workspace: Path, env: dict[str, str]):
+def _pty_session(
+    arguments: list[str],
+    workspace: Path,
+    env: dict[str, str],
+    *,
+    lang: str = "en",
+    cancel_event: threading.Event | None = None,
+):
     import fcntl
     import pty
     import struct
     import termios
 
+    if _is_cancelled(cancel_event):
+        raise QueryCancelled(t("err_cancelled", lang))
+
     master, slave = pty.openpty()
+    managed: _ManagedProcess | None = None
     try:
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 100, 220, 0, 0))
             try:
                 process = subprocess.Popen(
                     arguments,
-                    stdin=slave, stdout=slave, stderr=slave,
-                    cwd=workspace, env={**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"},
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    cwd=workspace,
+                    env={**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"},
                     start_new_session=True,
                 )
             except OSError:
-                raise QueryError("Could not start the Antigravity CLI.") from None
+                raise QueryError(t("err_start", lang)) from None
         finally:
             os.close(slave)
+        managed = _register_process(process, cancel_event=cancel_event, lang=lang)
         try:
             yield master
         finally:
-            _terminate_process_group(process)
+            _terminate_and_reap(managed)
     finally:
-        os.close(master)
+        with suppress(OSError):
+            os.close(master)
 
 
 _TERMINAL_REPLIES = {
@@ -440,6 +641,8 @@ def _read_pty_with_eof(
     *,
     complete_lines_only: bool = False,
     final_parse: Callable[[str], T | None] | None = None,
+    cancel_event: threading.Event | None = None,
+    lang: str = "en",
 ) -> tuple[T | None, bool]:
     hard_deadline = time.monotonic() + timeout
     settle_deadline: float | None = None
@@ -448,11 +651,13 @@ def _read_pty_with_eof(
     result: T | None = None
     eof = False
     while True:
+        if _is_cancelled(cancel_event):
+            raise QueryCancelled(t("err_cancelled", lang))
         active_deadline = settle_deadline if settle_deadline is not None else hard_deadline
         remaining = active_deadline - time.monotonic()
         if remaining <= 0:
             break
-        if not _wait_readable(fd, min(0.1, remaining)):
+        if not _wait_readable(fd, min(0.05, remaining)):
             continue
         try:
             chunk = os.read(fd, 65536)
@@ -491,6 +696,8 @@ def _read_pty(
     *,
     complete_lines_only: bool = False,
     final_parse: Callable[[str], T | None] | None = None,
+    cancel_event: threading.Event | None = None,
+    lang: str = "en",
 ) -> T | None:
     result, _ = _read_pty_with_eof(
         fd,
@@ -499,6 +706,8 @@ def _read_pty(
         settle=settle,
         complete_lines_only=complete_lines_only,
         final_parse=final_parse,
+        cancel_event=cancel_event,
+        lang=lang,
     )
     return result
 
@@ -509,39 +718,61 @@ def _at_prompt(text: str) -> bool | None:
     return None
 
 
-def _send_slash_command(fd: int, command: bytes) -> None:
+def _send_slash_command(
+    fd: int,
+    command: bytes,
+    cancel_event: threading.Event | None = None,
+    *,
+    lang: str = "en",
+) -> None:
+    if _is_cancelled(cancel_event):
+        raise QueryCancelled(t("err_cancelled", lang))
     # Give the TUI time to process the command text before submitting it.
     os.write(fd, command)
-    time.sleep(0.12)
+    _sleep_cancelable(0.12, cancel_event, lang=lang)
     os.write(fd, b"\r")
 
 
 def _query_terminal(
-    arguments: list[str], workspace: Path, env: dict[str, str], include_credits: bool
+    arguments: list[str],
+    workspace: Path,
+    env: dict[str, str],
+    include_credits: bool,
+    *,
+    lang: str = "en",
+    cancel_event: threading.Event | None = None,
 ) -> tuple[Usage, Credits | None]:
     try:
-        with _pty_session(arguments, workspace, env) as fd:
-            at_prompt, eof = _read_pty_with_eof(fd, _at_prompt, timeout=15)
+        with _pty_session(arguments, workspace, env, lang=lang, cancel_event=cancel_event) as fd:
+            at_prompt, eof = _read_pty_with_eof(
+                fd,
+                _at_prompt,
+                timeout=15,
+                cancel_event=cancel_event,
+                lang=lang,
+            )
             if not at_prompt:
                 if eof:
-                    raise QueryError("agy exited before reaching its prompt. Open agy to check setup or sign-in.")
-                raise QueryError("agy did not reach its prompt before timing out. Open agy and finish setup or sign-in.")
-            time.sleep(0.35)
-            _send_slash_command(fd, b"/usage")
+                    raise QueryError(t("err_pty_early_exit", lang))
+                raise QueryError(t("err_no_prompt", lang))
+            _sleep_cancelable(0.35, cancel_event, lang=lang)
+            _send_slash_command(fd, b"/usage", cancel_event, lang=lang)
             usage = _read_pty(
                 fd,
                 lambda text: usage_from_panel(text, require_complete=True),
                 timeout=15,
                 settle=0.35,
+                cancel_event=cancel_event,
+                lang=lang,
             )
             if usage is None:
-                raise QueryError("Could not read the complete quota panel. Check /usage in agy or try --print-mode.")
+                raise QueryError(t("err_no_panel", lang))
             credits = None
-            if include_credits:
-                with suppress(OSError):
+            if include_credits and not _is_cancelled(cancel_event):
+                try:
                     os.write(fd, b"\x1b")
-                    time.sleep(0.2)
-                    _send_slash_command(fd, b"/credits")
+                    _sleep_cancelable(0.2, cancel_event, lang=lang)
+                    _send_slash_command(fd, b"/credits", cancel_event, lang=lang)
                     credits = _read_pty(
                         fd,
                         credits_from_panel,
@@ -549,7 +780,13 @@ def _query_terminal(
                         settle=0.35,
                         complete_lines_only=True,
                         final_parse=credits_from_panel,
+                        cancel_event=cancel_event,
+                        lang=lang,
                     )
+                except OSError:
+                    credits = None
             return usage, credits
+    except QueryCancelled:
+        raise
     except OSError:
-        raise QueryError("The agy terminal session closed unexpectedly.") from None
+        raise QueryError(t("err_pty_closed", lang)) from None
