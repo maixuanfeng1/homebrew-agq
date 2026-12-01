@@ -14,7 +14,12 @@ class Agq < Formula
     libexec.install "src/agq"
     launcher = libexec/"agq-launcher.py"
     launcher.write <<~PYTHON
+      import sys
+      from pathlib import Path
+
+      sys.path.insert(0, str(Path(__file__).resolve().parent))
       from agq.cli import main
+
       raise SystemExit(main())
     PYTHON
     (bin/"agq").write_env_script python, %("#{launcher}"), {}
@@ -28,6 +33,7 @@ class Agq < Formula
   end
 
   test do
+    ENV["PYTHONSAFEPATH"] = "1"
     assert_equal "agq #{version}", shell_output("#{bin}/agq --version").strip
   end
 end
