@@ -37,7 +37,11 @@ class Credits:
 _CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 _DESCRIPTION = "Models within this group:"
 _PANEL_FOOTER = "Within each group,"
-_WINDOW = re.compile(r"^(Weekly|Five Hour|5[- ]?Hour) Limit\b", re.IGNORECASE)
+_WINDOW = re.compile(r"^([A-Za-z0-9-]+(?:\s+[A-Za-z0-9-]+){0,2})\s+Limit\b", re.IGNORECASE)
+_STATUS_BAR = re.compile(
+    r"(?:\?\s+for\s+shortcuts|\bshift\+tab\b|\bpress\s+esc\b|\besc\s+to\s+close\b)",
+    re.IGNORECASE,
+)
 _PERCENTAGE = re.compile(r"(?<![\w.+-])(\d+(?:\.\d+)?)\s*%(?!\w)")
 _DISABLED_STATUS = re.compile(
     r"^(?:status:\s*)?(?:quota\s+)?(paused|disabled|unavailable|suspended)(?:\s*[(.].*)?$",
@@ -46,7 +50,7 @@ _DISABLED_STATUS = re.compile(
 _REFRESH = re.compile(r"Refreshes? in\s+([^\n]+)", re.IGNORECASE)
 _DURATION_TOKEN = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
 _DURATION_FULL = re.compile(
-    r"^\s*\d+\s*[dhms](?:(?:\s+|,\s*|\s+and\s+)\d+\s*[dhms])*\s*\.?\s*$",
+    r"^\s*\d+\s*[dhms](?:(?:\s*,\s*|\s+and\s+|\s*)\d+\s*[dhms])*\s*\.?\s*$",
     re.IGNORECASE,
 )
 _CREDITS = re.compile(r"^[ \t]*Remaining AI Credits:[ \t]*([^\r\n]+)", re.MULTILINE | re.IGNORECASE)
@@ -96,7 +100,7 @@ class TerminalScreen:
         self._col = 0
 
     def _move_row(self, new_row: int) -> None:
-        if new_row > self._row and self._row < len(self._lines) and self._lines[self._row]:
+        if new_row != self._row and self._row < len(self._lines) and self._lines[self._row]:
             self._complete[self._row] = True
         self._row = max(0, min(self.rows - 1, new_row))
         self._ensure_row(self._row)
@@ -198,6 +202,20 @@ class TerminalScreen:
                         if buf[pos] == "\x07":
                             end_pos = pos + 1
                             break
+                        if buf[pos] == "\x1b" and pos + 1 < length and buf[pos + 1] == "\\":
+                            end_pos = pos + 2
+                            break
+                        pos += 1
+                    if end_pos == -1:
+                        if length - index <= _MAX_ESCAPE_BUFFER:
+                            self._pending = buf[index:]
+                        break
+                    index = end_pos
+                    continue
+                if nxt in ("P", "_", "^", "X"):
+                    pos = index + 2
+                    end_pos = -1
+                    while pos < length:
                         if buf[pos] == "\x1b" and pos + 1 < length and buf[pos + 1] == "\\":
                             end_pos = pos + 2
                             break
@@ -319,6 +337,15 @@ def _reset_from_text(duration: str, now: datetime) -> str | None:
         return None
 
 
+def _normalize_window(label: str) -> str:
+    normalized = " ".join(label.lower().split())
+    if normalized == "weekly":
+        return "weekly"
+    if normalized in ("five hour", "5-hour", "5 hour", "5h"):
+        return "5h"
+    return normalized
+
+
 def _usable_groups(groups: list[Group]) -> list[Group]:
     return [
         group for group in groups
@@ -343,7 +370,9 @@ def usage_from_panel(
     group = None
     bucket = None
     for index, line in enumerate(lines):
-        if line.startswith("Account:"):
+        if _STATUS_BAR.search(line):
+            bucket = None
+        elif line.startswith("Account:"):
             account = _label(line.removeprefix("Account:")) or None
         elif line.startswith(_DESCRIPTION):
             if group is None:
@@ -354,7 +383,7 @@ def usage_from_panel(
             if group is None:
                 group = Group("Models")
                 groups.append(group)
-            window = "weekly" if match[1].lower() == "weekly" else "5h"
+            window = _normalize_window(match[1])
             bucket = Window(name=_label(line), window=window)
             group.buckets.append(bucket)
             _read_window_line(bucket, line[match.end():].lstrip(" :-\t"), now)
@@ -372,13 +401,14 @@ def usage_from_panel(
 def _read_window_line(bucket: Window, line: str, now: datetime) -> None:
     if not line:
         return
-    if match := _PERCENTAGE.search(line):
-        percent = float(match[1])
-        if percent <= 100:
-            bucket.remaining_fraction = percent / 100
-    elif bucket.remaining_fraction is None and _DISABLED_STATUS.fullmatch(line):
-        bucket.disabled = True
-    if match := _REFRESH.search(line):
+    if bucket.remaining_fraction is None and not bucket.disabled:
+        if match := _PERCENTAGE.search(line):
+            percent = float(match[1])
+            if percent <= 100:
+                bucket.remaining_fraction = percent / 100
+        elif _DISABLED_STATUS.fullmatch(line):
+            bucket.disabled = True
+    if bucket.reset_time is None and (match := _REFRESH.search(line)):
         bucket.reset_time = _reset_from_text(match[1], now)
 
 
@@ -401,7 +431,7 @@ def usage_from_json(data: dict) -> Usage | None:
             reset = iso_reset_time(item.get("reset_time"))
             group.buckets.append(Window(
                 name=_label(item.get("name")) or "Quota",
-                window=_label(item.get("window")).lower(),
+                window=_normalize_window(_label(item.get("window"))),
                 remaining_fraction=remaining if remaining is not None and remaining <= 1 else None,
                 reset_time=_utc_string(reset) if reset is not None else None,
                 disabled=item.get("disabled") is True,

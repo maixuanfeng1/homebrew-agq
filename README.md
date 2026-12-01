@@ -57,7 +57,7 @@ agq --print-mode          # Query via agy print mode / 使用非交互模式
 
 - **macOS and Linux** use the official interactive quota panel by default. Terminal panel parsing has been tested with `agy 1.5.21` on macOS. Use `--print-mode` to query the official headless output.
 - **Windows** defaults to print mode. Native Windows querying has yet to be verified. Print mode requires `agy` to return a JSON result for its built-in command.
-- `agq` passes the current environment to `agy`. Use `--proxy URL` to set a proxy for the child process or `--direct` to clear its HTTP, HTTPS, general, gRPC, and SOCKS proxy environment variables.
+- `agq` passes the current environment to `agy`. Use `--proxy URL` to set a proxy for the child process (prefer environment variables like `HTTPS_PROXY` if your proxy URL includes credentials, so they stay out of process arguments; existing `NO_PROXY` still applies) or `--direct` to clear its HTTP, HTTPS, general, gRPC, and SOCKS proxy environment variables.
 
 此版本使用当前 `agy` 登录的单个账号。macOS 已实测，Linux 使用同一套终端查询逻辑，Windows 使用非交互模式且尚未实测。遇到登录或配额错误时，可以在官方 `agy` 中手动运行 `/usage` 核对。
 

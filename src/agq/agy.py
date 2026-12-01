@@ -4,7 +4,7 @@ import errno
 import json
 import os
 import re
-import select
+import selectors
 import shutil
 import signal
 import subprocess
@@ -338,7 +338,8 @@ def _print_command(
             error_text = str(error_field.get("message") or error_field)
         else:
             error_text = str(error_field)
-        raise _print_error(command, stderr + "\n" + error_text, error_code=str(error_code or ""))
+        diagnostics = error_text if (error_text or error_code) else stderr
+        raise _print_error(command, diagnostics, error_code=str(error_code or ""))
 
     metadata = envelope.get("command")
     turns = envelope.get("num_turns")
@@ -369,12 +370,15 @@ def _pty_session(arguments: list[str], workspace: Path, env: dict[str, str]):
     try:
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 100, 220, 0, 0))
-            process = subprocess.Popen(
-                arguments,
-                stdin=slave, stdout=slave, stderr=slave,
-                cwd=workspace, env={**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"},
-                start_new_session=True,
-            )
+            try:
+                process = subprocess.Popen(
+                    arguments,
+                    stdin=slave, stdout=slave, stderr=slave,
+                    cwd=workspace, env={**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"},
+                    start_new_session=True,
+                )
+            except OSError:
+                raise QueryError("Could not start the Antigravity CLI.") from None
         finally:
             os.close(slave)
         try:
@@ -422,6 +426,12 @@ def _reply_terminal_queries(fd: int, pending: bytes) -> bytes:
     return b""
 
 
+def _wait_readable(fd: int, timeout: float) -> bool:
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        return bool(selector.select(timeout))
+
+
 def _read_pty_with_eof(
     fd: int,
     parse: Callable[[str], T | None],
@@ -442,7 +452,7 @@ def _read_pty_with_eof(
         remaining = active_deadline - time.monotonic()
         if remaining <= 0:
             break
-        if not select.select([fd], [], [], min(0.1, remaining))[0]:
+        if not _wait_readable(fd, min(0.1, remaining)):
             continue
         try:
             chunk = os.read(fd, 65536)

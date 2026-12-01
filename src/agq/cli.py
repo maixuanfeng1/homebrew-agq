@@ -3,9 +3,12 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -96,6 +99,42 @@ def _dashboard(usage: Usage, credits: Credits | None, include_credits: bool, int
     return "\n".join(lines)
 
 
+class _TerminationSignal(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+@contextmanager
+def _handle_termination_signals():
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    handled: list[tuple[int, object]] = []
+
+    def _raise_termination(signum: int, _frame: object) -> None:
+        raise _TerminationSignal(signum)
+
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            previous = signal.getsignal(sig)
+            signal.signal(sig, _raise_termination)
+            handled.append((sig, previous))
+        except (OSError, ValueError):
+            pass
+    try:
+        yield
+    finally:
+        for sig, previous in handled:
+            try:
+                signal.signal(sig, previous)
+            except (OSError, ValueError):
+                pass
+
+
 def _silence_broken_stdout() -> None:
     try:
         devnull = os.open(os.devnull, os.O_WRONLY)
@@ -135,31 +174,34 @@ def main(argv: list[str] | None = None) -> int:
     include_credits = not args.no_credits
 
     try:
-        executable = find_agy()
-        env = agy_environment(args.proxy, args.direct)
-        with tempfile.TemporaryDirectory(prefix="agq-") as temporary:
-            workspace = Path(temporary).resolve()
-            while True:
-                try:
-                    usage, credits = query(executable, workspace, env, interactive=interactive, include_credits=include_credits)
-                except QueryError as error:
-                    print(f"agq: {error}", file=sys.stderr)
-                    if interval is None:
-                        return 1
-                else:
-                    if args.json:
-                        payload = {"usage": asdict(usage), "credits": asdict(credits) if credits else None}
-                        print(json.dumps(payload, indent=2 if interval is None else None), flush=True)
+        with _handle_termination_signals():
+            executable = find_agy()
+            env = agy_environment(args.proxy, args.direct)
+            with tempfile.TemporaryDirectory(prefix="agq-") as temporary:
+                workspace = Path(temporary).resolve()
+                while True:
+                    try:
+                        usage, credits = query(executable, workspace, env, interactive=interactive, include_credits=include_credits)
+                    except QueryError as error:
+                        print(f"agq: {error}", file=sys.stderr)
+                        if interval is None:
+                            return 1
                     else:
-                        if interval is not None and sys.stdout.isatty() and os.name != "nt":
-                            sys.stdout.write("\033[2J\033[H")
-                        print(_dashboard(usage, credits, include_credits, interval), flush=True)
-                    if interval is None:
-                        return 0
-                time.sleep(interval)
+                        if args.json:
+                            payload = {"usage": asdict(usage), "credits": asdict(credits) if credits else None}
+                            print(json.dumps(payload, indent=2 if interval is None else None), flush=True)
+                        else:
+                            if interval is not None and sys.stdout.isatty() and os.name != "nt":
+                                sys.stdout.write("\033[2J\033[H")
+                            print(_dashboard(usage, credits, include_credits, interval), flush=True)
+                        if interval is None:
+                            return 0
+                    time.sleep(interval)
     except BrokenPipeError:
         _silence_broken_stdout()
         return 0
+    except _TerminationSignal as terminated:
+        return 128 + terminated.signum
     except (QueryError, OSError) as error:
         print(f"agq: {error}", file=sys.stderr)
         return 1

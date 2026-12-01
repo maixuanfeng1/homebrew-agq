@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -157,33 +158,74 @@ class QuotaPanelTest(unittest.TestCase):
                 value = iso_reset_time(f"2026-12-01T04:00:00{suffix}")
                 self.assertEqual(value, datetime(2026, 12, 1, 4, microsecond=microseconds, tzinfo=timezone.utc))
 
-    @patch("agq.agy.select.select", return_value=([3], [], []))
+    def test_unknown_window_and_status_bar_do_not_corrupt_previous_bucket(self):
+        now = datetime(2026, 1, 25, tzinfo=timezone.utc)
+        panel = (
+            "Models & Quota\n"
+            "Weekly Limit Remaining\n"
+            "  50%\n"
+            "  Refreshes in 2h\n"
+            "Monthly Limit Remaining\n"
+            "  10%\n"
+            "  Refreshes in 20d\n"
+            "? for shortcuts   ctx 7%\n"
+        )
+        usage = usage_from_panel(panel, now)
+        self.assertIsNotNone(usage)
+        self.assertEqual(len(usage.groups[0].buckets), 2)
+        weekly, monthly = usage.groups[0].buckets
+        self.assertEqual(weekly.window, "weekly")
+        self.assertEqual(weekly.remaining_fraction, 0.5)
+        self.assertEqual(weekly.reset_time, "2026-01-25T02:00:00Z")
+        self.assertEqual(monthly.window, "monthly")
+        self.assertEqual(monthly.remaining_fraction, 0.1)
+        self.assertEqual(monthly.reset_time, "2026-02-14T00:00:00Z")
+
+    def test_compact_durations_and_dcs_apc_sequences(self):
+        now = datetime(2026, 1, 25, tzinfo=timezone.utc)
+        raw = (
+            "\x1bPignored-dcs\x1b\\\x1b_Gignored-apc\x1b\\"
+            "Models & Quota\n"
+            "Weekly Limit Remaining\n"
+            "  40%\n"
+            "  Refreshes in 1h30m\n"
+            "Five Hour Limit Remaining\n"
+            "  60%\n"
+            "  Refreshes in 1d3h\n"
+        )
+        usage = usage_from_panel(clean_terminal(raw), now)
+        self.assertIsNotNone(usage)
+        weekly, short = usage.groups[0].buckets
+        self.assertEqual(weekly.reset_time, "2026-01-25T01:30:00Z")
+        self.assertEqual(short.reset_time, "2026-01-26T03:00:00Z")
+
+    @patch("agq.agy._wait_readable", return_value=True)
     @patch("agq.agy.os.read", side_effect=[b"Remaining AI Credits: 1,2", b"34\r\n"])
-    def test_terminal_waits_for_complete_credit_field(self, read, _select):
+    def test_terminal_waits_for_complete_credit_field(self, read, _wait):
         credits = _read_pty(
             3, credits_from_panel, timeout=1, complete_lines_only=True, final_parse=credits_from_panel
         )
         self.assertEqual(credits.remaining_credits, 1234)
         self.assertEqual(read.call_count, 2)
 
-    @patch("agq.agy.select.select", return_value=([3], [], []))
+    @patch("agq.agy._wait_readable", return_value=True)
     @patch("agq.agy.os.read", side_effect=[b"Remaining AI Credits: 1234\r", b"Remaining AI Credits: 5678\r\n"])
-    def test_terminal_bare_cr_does_not_confirm_credit_early(self, read, _select):
+    def test_terminal_bare_cr_does_not_confirm_credit_early(self, read, _wait):
         credits = _read_pty(
             3, credits_from_panel, timeout=1, complete_lines_only=True, final_parse=credits_from_panel
         )
         self.assertEqual(credits.remaining_credits, 5678)
         self.assertEqual(read.call_count, 2)
 
-    @patch("agq.agy.select.select", return_value=([3], [], []))
+    @patch("agq.agy._wait_readable", return_value=True)
     @patch("agq.agy.os.read", side_effect=[b"Remaining AI Credits: 1234", b""])
-    def test_terminal_eof_accepts_credit_without_trailing_newline(self, _read, _select):
+    def test_terminal_eof_accepts_credit_without_trailing_newline(self, _read, _wait):
         credits = _read_pty(
             3, credits_from_panel, timeout=1, complete_lines_only=True, final_parse=credits_from_panel
         )
         self.assertEqual(credits.remaining_credits, 1234)
 
-    @patch("agq.agy.select.select", return_value=([3], [], []))
+    @patch("agq.agy._wait_readable", return_value=True)
     @patch(
         "agq.agy.os.read",
         side_effect=[
@@ -192,7 +234,7 @@ class QuotaPanelTest(unittest.TestCase):
             b"",
         ],
     )
-    def test_redraw_invalidating_panel_clears_stale_result(self, _read, _select):
+    def test_redraw_invalidating_panel_clears_stale_result(self, _read, _wait):
         usage = _read_pty(
             3, lambda text: usage_from_panel(text, require_complete=True), timeout=1, settle=0.5
         )
@@ -408,6 +450,47 @@ class LivePtyAndProcessGroupTest(unittest.TestCase):
             fake_agy = self._write_script(root_path, "agy", "raise SystemExit(1)")
             with self.assertRaisesRegex(QueryError, "exited before reaching its prompt"):
                 query(str(fake_agy), root_path, os.environ.copy(), interactive=True, include_credits=False)
+
+    def test_pty_missing_executable_reports_start_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            with self.assertRaisesRegex(QueryError, "Could not start the Antigravity CLI"):
+                query(str(root_path / "missing-agy"), root_path, os.environ.copy(), interactive=True, include_credits=False)
+
+    def test_sigterm_to_cli_cleans_up_agy_process_group(self):
+        with tempfile.TemporaryDirectory() as root:
+            root_path = Path(root)
+            pid_file = root_path / "agy.pid"
+            fake_agy = self._write_script(
+                root_path,
+                "agy",
+                f"""
+                import os, time
+                with open({str(pid_file)!r}, "w") as handle:
+                    handle.write(str(os.getpid()))
+                time.sleep(30)
+                """,
+            )
+            env = {
+                **os.environ,
+                "PATH": f"{root_path}{os.pathsep}{os.environ.get('PATH', '')}",
+                "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+            }
+            with subprocess.Popen(
+                [sys.executable, "-c", "from agq.cli import main; raise SystemExit(main())", "--interactive"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            ) as proc:
+                deadline = time.monotonic() + 5
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                agy_pid = int(pid_file.read_text().strip())
+                proc.send_signal(signal.SIGTERM)
+                returncode = proc.wait(timeout=5)
+            self.assertEqual(returncode, 128 + signal.SIGTERM)
+            time.sleep(0.1)
+            self.assertFalse(_pid_alive(agy_pid))
 
     def test_pty_session_kills_sigterm_ignoring_descendant_even_after_leader_exits(self):
         with tempfile.TemporaryDirectory() as root:
