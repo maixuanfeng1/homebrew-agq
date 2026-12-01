@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agq-cli"
+dynamic = ["version"]
+description = "Check Google Antigravity model quotas from the terminal"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.scripts]
+agq = "agq.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "agq.__version__"}
