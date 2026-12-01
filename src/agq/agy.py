@@ -45,7 +45,7 @@ def agy_environment(proxy: str | None, direct: bool) -> dict[str, str]:
     env = os.environ.copy()
     if proxy or direct:
         for key in list(env):
-            if key.lower() in {"http_proxy", "https_proxy", "all_proxy"}:
+            if key.lower() in {"http_proxy", "https_proxy", "all_proxy", "grpc_proxy", "socks_proxy"}:
                 del env[key]
     if proxy:
         env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy, http_proxy=proxy, https_proxy=proxy)
@@ -62,7 +62,8 @@ def query(
     include_credits: bool,
 ) -> tuple[Usage, Credits | None]:
     # Only trust the empty directory agq created for this session.
-    arguments = [executable, "--settings", json.dumps({"trustedWorkspaces": [str(workspace)]})]
+    settings = {"trustedWorkspaces": [str(workspace)], "disableSlashCommands": False}
+    arguments = [executable, "--settings", json.dumps(settings)]
     if interactive:
         return _query_terminal(arguments, workspace, env, include_credits)
 
@@ -92,22 +93,6 @@ def _print_error(command: str, diagnostics: str) -> QueryError:
     return QueryError(f"agy {command} {detail}")
 
 
-def _json_response(stdout: str) -> dict | None:
-    try:
-        payload = json.loads(stdout)
-    except ValueError:
-        # Some CLI versions prepend diagnostic lines to the one-line response.
-        for line in reversed(stdout.splitlines()):
-            if line.lstrip().startswith("{"):
-                try:
-                    payload = json.loads(line)
-                except ValueError:
-                    continue
-                return payload if isinstance(payload, dict) else None
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
 def _print_command(
     arguments: list[str], workspace: Path, env: dict[str, str], command: str
 ) -> tuple[dict, str]:
@@ -122,23 +107,31 @@ def _print_command(
     except OSError:
         raise QueryError("Could not start the Antigravity CLI.") from None
 
-    envelope = _json_response(proc.stdout)
     if proc.returncode:
         raise _print_error(command, proc.stderr + proc.stdout)
-    if envelope is None:
-        return {}, clean_terminal(proc.stdout)
+    try:
+        envelope = json.loads(proc.stdout)
+    except ValueError:
+        raise QueryError(f"agy {command} did not return a JSON command result.") from None
+    if not isinstance(envelope, dict):
+        raise QueryError(f"agy {command} did not return a JSON command result.")
     if envelope.get("status") not in ("SUCCESS", "OK"):
         raise _print_error(command, proc.stderr + str(envelope.get("error", "")))
 
     metadata = envelope.get("command")
-    data = {}
-    if isinstance(metadata, dict) and metadata.get("name") == command:
-        if isinstance(metadata.get("data"), dict):
-            data = metadata["data"]
-        if command == "/usage" and not data.get("account") and envelope.get("account"):
-            data = {**data, "account": envelope["account"]}
-    elif envelope.get("num_turns") != 0:
+    turns = envelope.get("num_turns")
+    zero_turns = type(turns) is int and turns == 0
+    if metadata is None:
+        identifies_command = zero_turns
+    else:
+        identifies_command = isinstance(metadata, dict) and metadata.get("name") == command
+    if not identifies_command or ("num_turns" in envelope and not zero_turns):
         raise QueryError(f"agy {command} did not return a built-in command result.")
+
+    raw_data = metadata.get("data") if isinstance(metadata, dict) else None
+    data = raw_data if isinstance(raw_data, dict) else {}
+    if command == "/usage" and not data.get("account") and envelope.get("account"):
+        data = {**data, "account": envelope["account"]}
     response = envelope.get("response")
     return data, clean_terminal(response) if isinstance(response, str) else ""
 
@@ -256,7 +249,10 @@ def _query_terminal(
                     os.write(fd, b"\x1b")
                     time.sleep(0.2)
                     _send_slash_command(fd, b"/credits")
-                    credits = _read_pty(fd, credits_from_panel, timeout=5)
+                    credits = _read_pty(
+                        fd, lambda text: credits_from_panel(text, complete_lines_only=True),
+                        timeout=5, settle=0.35,
+                    )
             return usage, credits
     except OSError:
         raise QueryError("The agy terminal session closed unexpectedly.") from None

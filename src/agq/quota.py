@@ -65,6 +65,8 @@ def _number(value: object) -> float | None:
 def iso_reset_time(value: object) -> datetime | None:
     if not isinstance(value, str):
         return None
+    # Python 3.9 and 3.10 accept only three or six fractional digits.
+    value = re.sub(r"(?<=:\d{2})[.,]([0-9]+)", lambda m: "." + m[1][:6].ljust(6, "0"), value)
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
@@ -172,7 +174,9 @@ def usage_from_json(data: dict) -> Usage | None:
     return Usage(_label(data.get("account")) or None, groups) if groups else None
 
 
-def credits_from_panel(text: str) -> Credits | None:
+def credits_from_panel(text: str, *, complete_lines_only: bool = False) -> Credits | None:
+    if complete_lines_only:
+        text = text.rpartition("\n")[0]
     matches = _CREDITS.findall(text)
     if not matches:
         return None
