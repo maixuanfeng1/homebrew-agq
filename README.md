@@ -18,18 +18,18 @@ Homebrew 会安装 `agq` 和所需的 Python。首次查询前，先安装并登
 
 ### From a downloaded wheel / 从安装包安装
 
-The Python package supports Python 3.9+. Run this in the directory containing the downloaded wheel. pipx creates an isolated environment for `agq` and exposes the command through its app directory. [pipx setup](https://pipx.pypa.io/stable/how-to/install-pipx.html)
+The Python package supports Python 3.9+. Download the wheel from [GitHub Releases](https://github.com/maixuanfeng1/homebrew-agq/releases) and run this in the directory containing it. pipx creates an isolated environment for `agq` and exposes the command through its app directory. [pipx setup](https://pipx.pypa.io/stable/how-to/install-pipx.html)
 
-Python 安装包支持 Python 3.9 及以上版本。在 wheel 文件所在目录执行下面的命令。pipx 会为 `agq` 创建独立环境，并把命令放到 pipx 的应用目录。
+Python 安装包支持 Python 3.9 及以上版本。从 [GitHub Releases](https://github.com/maixuanfeng1/homebrew-agq/releases) 下载 wheel 文件后，在对应目录执行下面的命令。pipx 会为 `agq` 创建独立环境，并把命令放到 pipx 的应用目录。
 
 ```sh
-pipx install ./agq_cli-0.1.0-py3-none-any.whl
+pipx install ./agq_cli-0.1.1-py3-none-any.whl
 ```
 
 If you already use a Python virtual environment, you can install the wheel there with pip. 如果已在使用 Python 虚拟环境，可以用 pip 安装。
 
 ```sh
-python -m pip install ./agq_cli-0.1.0-py3-none-any.whl
+python -m pip install ./agq_cli-0.1.1-py3-none-any.whl
 ```
 
 ### From source / 从源码安装
