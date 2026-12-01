@@ -475,9 +475,11 @@ class LivePtyAndProcessGroupTest(unittest.TestCase):
                 **os.environ,
                 "PATH": f"{root_path}{os.pathsep}{os.environ.get('PATH', '')}",
                 "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+                "AGQ_NO_T3": "1",
             }
+            env.pop("AGQ_CONFIG", None)
             with subprocess.Popen(
-                [sys.executable, "-c", "from agq.cli import main; raise SystemExit(main())", "--interactive"],
+                [sys.executable, "-c", "from agq.cli import main; raise SystemExit(main())", "--interactive", "--system"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,
@@ -596,10 +598,12 @@ class CliValidationAndPipeTest(unittest.TestCase):
                 **os.environ,
                 "PATH": f"{root_path}{os.pathsep}{os.environ.get('PATH', '')}",
                 "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+                "AGQ_NO_T3": "1",
             }
+            env.pop("AGQ_CONFIG", None)
             with subprocess.Popen(
                 [sys.executable, "-c", "from agq.cli import main; raise SystemExit(main())",
-                 "--print-mode", "--json", "--no-credits"],
+                 "--print-mode", "--json", "--no-credits", "--system"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=env,

@@ -1,27 +1,56 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import errno
 import json
 import os
 import signal
 import sys
-import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import __version__
-from .agy import QueryError, agy_environment, find_agy, query
+from .agy import QueryCancelled, QueryError, agy_environment, find_agy, query, terminate_active_processes
+from .i18n import detect_language, format_reset_label, t
+from .profiles import Profile, resolve_targets, sanitize_label, staged_profile_env
 from .quota import Credits, Usage, Window, iso_reset_time
 
-
-WINDOW_LABELS = {"5h": "5-hour limit", "weekly": "Weekly limit"}
 WINDOW_ORDER = {"5h": 0, "weekly": 1}
 _MAX_WATCH_SECONDS = 86400
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+CYAN = "\033[36m"
+BRIGHT_CYAN = "\033[96m"
+BRIGHT_GREEN = "\033[92m"
+BRIGHT_YELLOW = "\033[93m"
+BRIGHT_RED = "\033[91m"
+WHITE = "\033[37m"
+GRAY = "\033[90m"
+
+
+@dataclass
+class TargetResult:
+    profile: Profile
+    usage: Usage | None = None
+    credits: Credits | None = None
+    error: str | None = None
+    error_code: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None and self.usage is not None
+
+
+class _TerminationState:
+    def __init__(self) -> None:
+        self.cancel_event = threading.Event()
+        self.signum: int | None = None
 
 
 def _validate_proxy(value: str) -> str | None:
@@ -37,83 +66,230 @@ def _validate_proxy(value: str) -> str | None:
     return value
 
 
-def _reset_label(reset_time: str | None, now: datetime) -> str:
-    reset = iso_reset_time(reset_time)
-    if reset is None:
-        return ""
+def _use_color() -> bool:
+    return os.name != "nt" and sys.stdout.isatty() and "NO_COLOR" not in os.environ
+
+
+def _paint(text: str, code: str, color: bool) -> str:
+    return f"{code}{text}{RESET}" if color else text
+
+
+def _safe_text(value: str | None) -> str:
+    return sanitize_label(value) or ""
+
+
+def _safe_print(text: str, *, stream=None, flush: bool = False) -> None:
+    target = sys.stdout if stream is None else stream
     try:
-        seconds = int((reset - now).total_seconds())
-        clock = reset.astimezone().strftime("%m-%d %H:%M")
-    except OverflowError:
-        return ""
-    if seconds <= 0:
-        return f"Resets soon ({clock})"
-    days, remainder = divmod(seconds, 86400)
-    hours, remainder = divmod(remainder, 3600)
-    minutes = remainder // 60
-    duration = " ".join(f"{count}{unit}" for count, unit in ((days, "d"), (hours, "h"), (minutes, "m")) if count)
-    return f"Resets in {duration or '<1m'} ({clock})"
+        print(text, file=target, flush=flush)
+    except UnicodeEncodeError:
+        encoding = getattr(target, "encoding", None) or "utf-8"
+        fallback = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        print(fallback, file=target, flush=flush)
 
 
-def _bar(window: Window, color: bool) -> str:
+def _window_label(window: Window, lang: str) -> str:
+    if window.window == "5h":
+        return t("window_5h", lang)
+    if window.window == "weekly":
+        return t("window_weekly", lang)
+    return _safe_text(window.name)
+
+
+def _pad_label(label: str, width: int, lang: str) -> str:
+    if lang == "zh":
+        display_len = sum(2 if ord(ch) > 127 else 1 for ch in label)
+        return label + " " * max(0, width - display_len)
+    return f"{label:<{width}}"
+
+
+def _bar(window: Window, color: bool, lang: str = "en") -> str:
     if window.disabled:
-        return f"{'-' * 20}  paused"
+        rail = _paint("-" * 20, GRAY, color)
+        return f"{rail}  {_paint(t('status_paused', lang), GRAY, color)}"
     if window.remaining_fraction is None:
-        return f"{'-' * 20}  unknown"
+        rail = _paint("-" * 20, GRAY, color)
+        return f"{rail}  {_paint(t('status_unknown', lang), GRAY, color)}"
     fraction = window.remaining_fraction
     filled = round(fraction * 20)
     full, empty = ("#", "-") if os.name == "nt" else ("█", "░")
-    bar = full * filled + empty * (20 - filled)
-    if color:
-        tone = 32 if fraction >= 0.5 else 33 if fraction >= 0.2 else 31
-        bar = f"\033[{tone}m{bar}\033[0m"
-    return f"{bar}  {fraction:6.1%}"
+    if fraction >= 0.5:
+        tone = BRIGHT_GREEN
+    elif fraction >= 0.2:
+        tone = BRIGHT_YELLOW
+    else:
+        tone = BRIGHT_RED
+    bar = _paint(full * filled, tone, color) + _paint(empty * (20 - filled), GRAY, color)
+    pct = _paint(f"{fraction:6.1%}", BOLD + tone, color)
+    return f"{bar}  {pct}"
 
 
-def _dashboard(usage: Usage, credits: Credits | None, include_credits: bool, interval: int | None) -> str:
+def _format_credits_balance(credits: Credits | None, lang: str, color: bool) -> str:
+    if credits is None:
+        return t("credits_unavailable", lang)
+    if credits.remaining_credits is not None:
+        amount = f"{credits.remaining_credits:,}".removesuffix(".0")
+        note = _safe_text(credits.note) if credits.note else None
+        if note and lang == "zh" and note.lower() == "not enabled":
+            note = t("credits_not_enabled", lang)
+        return f"{amount} ({note})" if note else amount
+    if credits.note:
+        note = _safe_text(credits.note)
+        return t("credits_not_enabled", lang) if (lang == "zh" and note.lower() == "not enabled") else note
+    return t("credits_unavailable", lang)
+
+
+def _render_usage_body(
+    usage: Usage,
+    credits: Credits | None,
+    *,
+    include_credits: bool,
+    now: datetime,
+    color: bool,
+    lang: str,
+) -> list[str]:
+    lines: list[str] = []
+    if not usage.groups:
+        lines.append(t("no_groups", lang))
+    else:
+        label_width = 9 if lang == "zh" else 15
+        for group in usage.groups:
+            lines.append("")
+            lines.append(_paint(_safe_text(group.name), BOLD + WHITE, color))
+            if group.description:
+                lines.append(_paint(f"  {_safe_text(group.description)}", GRAY, color))
+            for window in sorted(group.buckets, key=lambda bucket: WINDOW_ORDER.get(bucket.window, 2)):
+                label = _pad_label(_window_label(window, lang), label_width, lang)
+                if window.disabled:
+                    extra = _paint(t("paused_note", lang), GRAY, color) if lang == "zh" else ""
+                else:
+                    reset_text = format_reset_label(iso_reset_time(window.reset_time), now, lang)
+                    tone = CYAN if (window.remaining_fraction or 0) > 0 else BRIGHT_RED
+                    extra = _paint(reset_text, tone, color) if reset_text else ""
+                row = f"  {label}  {_bar(window, color, lang)}"
+                if extra:
+                    row = f"{row}  {extra}"
+                lines.append(row.rstrip())
+    if include_credits:
+        balance = _format_credits_balance(credits, lang, color)
+        lines.extend(("", f"{t('credits_label', lang)}  {balance}"))
+    return lines
+
+
+def _dashboard(
+    usage: Usage,
+    credits: Credits | None,
+    include_credits: bool,
+    interval: int | None,
+    *,
+    lang: str = "en",
+    label: str | None = None,
+) -> str:
     now = datetime.now(timezone.utc)
     timestamp = now.astimezone().strftime("%Y-%m-%d %H:%M:%S")
-    lines = [f"Antigravity quotas  |  {timestamp}"]
-    if usage.account:
-        lines.append(f"Account  {usage.account}")
-    color = os.name != "nt" and sys.stdout.isatty() and "NO_COLOR" not in os.environ
-    for group in usage.groups:
-        lines.extend(("", group.name))
-        if group.description:
-            lines.append(f"  {group.description}")
-        for window in sorted(group.buckets, key=lambda bucket: WINDOW_ORDER.get(bucket.window, 2)):
-            label = WINDOW_LABELS.get(window.window, window.name)
-            reset = "" if window.disabled else _reset_label(window.reset_time, now)
-            lines.append(f"  {label:15}  {_bar(window, color)}  {reset}".rstrip())
-    if include_credits:
-        balance = "Unavailable"
-        if credits is not None:
-            if credits.remaining_credits is not None:
-                amount = f"{credits.remaining_credits:,}".removesuffix(".0")
-                balance = f"{amount} ({credits.note})" if credits.note else amount
-            elif credits.note:
-                balance = credits.note
-        lines.extend(("", f"AI Credits  {balance}"))
+    color = _use_color()
+    title = _paint(t("title_single", lang), BOLD + BRIGHT_CYAN, color)
+    ts = _paint(timestamp, GRAY, color)
+    lines = [f"{title}  |  {ts}"]
+    safe_label = _safe_text(label)
+    safe_account = _safe_text(usage.account)
+    if safe_label or safe_account:
+        desc = f"{safe_label} ({safe_account})" if (safe_label and safe_account) else (safe_account or safe_label)
+        lines.append(_paint(f"{t('account_label', lang)}  {desc}", GRAY, color))
+    lines.extend(
+        _render_usage_body(
+            usage,
+            credits,
+            include_credits=include_credits,
+            now=now,
+            color=color,
+            lang=lang,
+        )
+    )
     if interval is not None:
-        lines.append(f"\nRefresh every {interval}s   Ctrl+C to quit")
+        lines.append("")
+        lines.append(_paint(t("watch_footer", lang, interval=interval), GRAY, color))
     return "\n".join(lines)
 
 
-class _TerminationSignal(BaseException):
-    def __init__(self, signum: int) -> None:
-        super().__init__(signum)
-        self.signum = signum
+def _render_results_dashboard(
+    results: list[TargetResult],
+    *,
+    include_credits: bool,
+    interval: int | None,
+    lang: str,
+) -> str:
+    if len(results) == 1 and results[0].ok and results[0].usage is not None:
+        return _dashboard(
+            results[0].usage,
+            results[0].credits,
+            include_credits,
+            interval,
+            lang=lang,
+            label=results[0].profile.name,
+        )
+
+    now = datetime.now(timezone.utc)
+    timestamp = now.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    color = _use_color()
+    title = _paint(t("title_multi", lang), BOLD + BRIGHT_CYAN, color)
+    ts = _paint(timestamp, GRAY, color)
+    heavy = "=" * 64 if os.name == "nt" else "═" * 64
+    light = "-" * 64 if os.name == "nt" else "─" * 64
+    lines = [f"{title}  |  {ts}"]
+
+    for idx, res in enumerate(results):
+        lines.append(_paint(heavy, GRAY, color))
+        name = _safe_text(res.profile.name or res.profile.instance_id or res.profile.source)
+        account = _safe_text((res.usage.account if res.usage else None) or res.profile.account_hint)
+        bullet = "*" if os.name == "nt" else "●"
+        if not res.ok:
+            head = _paint(f"{bullet} {name}", BOLD + BRIGHT_YELLOW, color)
+            if account:
+                head = f"{head}  {_paint(account, GRAY, color)}"
+            lines.append(head)
+            lines.append(_paint(light, GRAY, color))
+            lines.append(_paint(f"  {_safe_text(res.error)}", BRIGHT_RED, color))
+        else:
+            assert res.usage is not None
+            head = _paint(f"{bullet} {name}", BOLD + BRIGHT_CYAN, color)
+            if account:
+                head = f"{head}  {_paint(account, WHITE, color)}"
+            lines.append(head)
+            lines.append(_paint(light, GRAY, color))
+            body = _render_usage_body(
+                res.usage,
+                res.credits,
+                include_credits=include_credits,
+                now=now,
+                color=color,
+                lang=lang,
+            )
+            if body and body[0] == "":
+                body = body[1:]
+            lines.extend(body)
+        if idx < len(results) - 1:
+            lines.append("")
+
+    if interval is not None:
+        lines.append("")
+        lines.append(_paint(t("watch_footer", lang, interval=interval), GRAY, color))
+    return "\n".join(lines)
 
 
 @contextmanager
 def _handle_termination_signals():
+    state = _TerminationState()
     if threading.current_thread() is not threading.main_thread():
-        yield
+        yield state
         return
     handled: list[tuple[int, object]] = []
 
-    def _raise_termination(signum: int, _frame: object) -> None:
-        raise _TerminationSignal(signum)
+    def _record_termination(signum: int, _frame: object) -> None:
+        # Never raise inside a signal handler: avoids Future lock deadlocks and Popen orphan races.
+        if state.signum is None:
+            state.signum = signum
+        state.cancel_event.set()
 
     for name in ("SIGTERM", "SIGHUP"):
         sig = getattr(signal, name, None)
@@ -121,17 +297,19 @@ def _handle_termination_signals():
             continue
         try:
             previous = signal.getsignal(sig)
-            signal.signal(sig, _raise_termination)
+            signal.signal(sig, _record_termination)
             handled.append((sig, previous))
         except (OSError, ValueError):
             pass
     try:
-        yield
+        yield state
     finally:
         for sig, previous in handled:
+            if previous is None:
+                continue
             try:
                 signal.signal(sig, previous)
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError):
                 pass
 
 
@@ -146,64 +324,387 @@ def _silence_broken_stdout() -> None:
         pass
 
 
+def _safe_os_error_message(error: OSError, lang: str) -> str:
+    reason = errno.errorcode.get(error.errno, type(error).__name__) if error.errno else type(error).__name__
+    return t("err_staging_io", lang, reason=reason)
+
+
+def _fetch_one(
+    executable: str,
+    profile: Profile,
+    *,
+    proxy: str | None,
+    direct: bool,
+    interactive: bool,
+    include_credits: bool,
+    lang: str,
+    cancel_event: threading.Event | None = None,
+) -> TargetResult:
+    if cancel_event is not None and cancel_event.is_set():
+        raise QueryCancelled(t("err_cancelled", lang))
+    if profile.missing_token:
+        return TargetResult(
+            profile=profile,
+            error=t("missing_token", lang),
+            error_code="missing_token",
+        )
+    metadata: dict[str, str | None] = {}
+    try:
+        with staged_profile_env(
+            profile.token_path,
+            trusted_root=profile.trusted_root,
+            metadata=metadata,
+        ) as (extra_env, workspace):
+            if cancel_event is not None and cancel_event.is_set():
+                raise QueryCancelled(t("err_cancelled", lang))
+            env = agy_environment(proxy, direct, extra_env=extra_env)
+            usage, credits = query(
+                executable,
+                workspace,
+                env,
+                interactive=interactive,
+                include_credits=include_credits,
+                lang=lang,
+                cancel_event=cancel_event,
+            )
+        if usage.account:
+            usage.account = sanitize_label(usage.account, max_len=254)
+        fresh_hint = metadata.get("account_hint") or profile.account_hint
+        if not usage.account and fresh_hint:
+            usage.account = sanitize_label(fresh_hint, max_len=254)
+        return TargetResult(profile=profile, usage=usage, credits=credits)
+    except QueryCancelled:
+        raise
+    except QueryError as error:
+        return TargetResult(profile=profile, error=str(error), error_code="query_error")
+    except OSError as error:
+        return TargetResult(
+            profile=profile,
+            error=_safe_os_error_message(error, lang),
+            error_code="staging_io",
+        )
+    except Exception:
+        return TargetResult(
+            profile=profile,
+            error=t("err_unexpected", lang),
+            error_code="unexpected_error",
+        )
+
+
+def _fetch_all(
+    executable: str,
+    targets: list[Profile],
+    *,
+    proxy: str | None,
+    direct: bool,
+    interactive: bool,
+    include_credits: bool,
+    lang: str,
+    cancel_event: threading.Event | None = None,
+) -> list[TargetResult]:
+    if len(targets) == 1:
+        return [
+            _fetch_one(
+                executable,
+                targets[0],
+                proxy=proxy,
+                direct=direct,
+                interactive=interactive,
+                include_credits=include_credits,
+                lang=lang,
+                cancel_event=cancel_event,
+            )
+        ]
+
+    ordered: list[TargetResult | None] = [None] * len(targets)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(targets)))
+    cancelled = False
+    try:
+        future_to_idx = {
+            pool.submit(
+                _fetch_one,
+                executable,
+                target,
+                proxy=proxy,
+                direct=direct,
+                interactive=interactive,
+                include_credits=include_credits,
+                lang=lang,
+                cancel_event=cancel_event,
+            ): idx
+            for idx, target in enumerate(targets)
+        }
+        pending = set(future_to_idx.keys())
+        while pending:
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=0.05,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for future in done:
+                idx = future_to_idx[future]
+                try:
+                    ordered[idx] = future.result()
+                except QueryCancelled:
+                    cancelled = True
+                except Exception:
+                    ordered[idx] = TargetResult(
+                        profile=targets[idx],
+                        error=t("err_unexpected", lang),
+                        error_code="unexpected_error",
+                    )
+    except KeyboardInterrupt:
+        if cancel_event is not None:
+            cancel_event.set()
+        terminate_active_processes()
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        if cancelled:
+            terminate_active_processes()
+            pool.shutdown(wait=True, cancel_futures=True)
+            raise QueryCancelled(t("err_cancelled", lang))
+        pool.shutdown(wait=True)
+    return [item for item in ordered if item is not None]
+
+
+def _fetch_with_spinner(
+    executable: str,
+    targets: list[Profile],
+    *,
+    proxy: str | None,
+    direct: bool,
+    interactive: bool,
+    include_credits: bool,
+    lang: str,
+    show_spinner: bool,
+    cancel_event: threading.Event | None = None,
+) -> list[TargetResult]:
+    if not show_spinner:
+        return _fetch_all(
+            executable,
+            targets,
+            proxy=proxy,
+            direct=direct,
+            interactive=interactive,
+            include_credits=include_credits,
+            lang=lang,
+            cancel_event=cancel_event,
+        )
+
+    stop = threading.Event()
+    if len(targets) > 1:
+        names = " / ".join(_safe_text(p.name or p.instance_id or p.source) for p in targets)
+        msg = t("spinner_multi", lang, count=len(targets), names=names)
+    else:
+        msg = t("spinner_single", lang)
+
+    def spin() -> None:
+        frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        i = 0
+        while not stop.is_set():
+            sys.stderr.write(f"\r{CYAN}{frames[i % len(frames)]}{RESET} {msg}")
+            sys.stderr.flush()
+            i += 1
+            if stop.wait(0.08):
+                break
+        sys.stderr.write("\r\033[2K")
+        sys.stderr.flush()
+
+    worker = threading.Thread(target=spin, daemon=True)
+    worker.start()
+    try:
+        return _fetch_all(
+            executable,
+            targets,
+            proxy=proxy,
+            direct=direct,
+            interactive=interactive,
+            include_credits=include_credits,
+            lang=lang,
+            cancel_event=cancel_event,
+        )
+    finally:
+        stop.set()
+        worker.join(timeout=1.0)
+
+
+def _to_json_payload(results: list[TargetResult]) -> dict:
+    if len(results) == 1:
+        res = results[0]
+        if res.ok and res.usage is not None:
+            return {
+                "usage": asdict(res.usage),
+                "credits": asdict(res.credits) if res.credits else None,
+            }
+        payload: dict = {
+            "usage": None,
+            "credits": None,
+            "error": res.error,
+        }
+        if res.error_code:
+            payload["error_code"] = res.error_code
+        return payload
+    accounts = []
+    for res in results:
+        entry: dict = {
+            "name": res.profile.name,
+            "source": res.profile.source,
+            "status": "ok" if res.ok else "error",
+        }
+        if res.ok and res.usage is not None:
+            entry["usage"] = asdict(res.usage)
+            entry["credits"] = asdict(res.credits) if res.credits else None
+        else:
+            entry["error"] = res.error
+            if res.error_code:
+                entry["error_code"] = res.error_code
+        accounts.append(entry)
+    return {"accounts": accounts}
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="agq", description="Show Google Antigravity quotas and reset times.")
+    parser = argparse.ArgumentParser(
+        prog="agq",
+        description="Show Google Antigravity quotas and reset times (single or multi-account).",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("-w", "--watch", nargs="?", const=300, type=int, metavar="SECONDS",
-                        help="refresh continuously (default 300s, minimum 60s, maximum 86400s)")
+    target_group = parser.add_mutually_exclusive_group()
+    target_group.add_argument(
+        "-P",
+        "--profile",
+        metavar="NAME",
+        help="query only the named profile or T3 Code instance",
+    )
+    target_group.add_argument(
+        "--system",
+        action="store_true",
+        help="ignore configured/T3 profiles and query the default agy CLI account",
+    )
+    parser.add_argument(
+        "--lang",
+        choices=("auto", "en", "zh"),
+        default="auto",
+        help="display language (default: auto-detect from system locale)",
+    )
+    parser.add_argument(
+        "-w",
+        "--watch",
+        nargs="?",
+        const=300,
+        type=int,
+        metavar="SECONDS",
+        help="refresh continuously (default 300s, minimum 60s, maximum 86400s)",
+    )
     parser.add_argument("--json", action="store_true", help="output JSON (one object per line with --watch)")
     parser.add_argument("--no-credits", action="store_true", help="skip the /credits query")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("-i", "--interactive", action="store_true", help="read the agy terminal panel (macOS and Linux)")
     modes.add_argument("-p", "--print-mode", action="store_true", help="use agy print mode")
     network = parser.add_mutually_exclusive_group()
-    network.add_argument("--proxy", metavar="URL",
-                         help="pass an HTTP(S) proxy to agy (existing NO_PROXY still applies)")
+    network.add_argument(
+        "--proxy",
+        metavar="URL",
+        help="pass an HTTP(S) proxy to agy (existing NO_PROXY still applies)",
+    )
     network.add_argument("--direct", action="store_true", help="clear proxy environment variables for agy")
     args = parser.parse_args(argv)
 
+    lang = detect_language(args.lang)
     has_pty = sys.platform in ("darwin", "linux")
+    if args.profile is not None and not args.profile.strip():
+        parser.error(t("profile_empty", lang))
     if args.interactive and not has_pty:
-        parser.error("--interactive requires macOS or Linux. Use --print-mode on this platform.")
+        parser.error(t("err_interactive_platform", lang))
     if args.proxy is not None and _validate_proxy(args.proxy) is None:
-        parser.error("--proxy must be a valid http:// or https:// URL with a hostname.")
+        parser.error(t("err_invalid_proxy", lang))
     if args.watch is not None and (args.watch <= 0 or args.watch > _MAX_WATCH_SECONDS):
-        parser.error(f"--watch must be between 1 and {_MAX_WATCH_SECONDS} seconds.")
+        parser.error(t("err_watch_bounds", lang, max_seconds=_MAX_WATCH_SECONDS))
     interactive = has_pty and not args.print_mode
     interval = None if args.watch is None else max(60, args.watch)
     include_credits = not args.no_credits
+    show_spinner = not args.json and os.name != "nt" and sys.stderr.isatty()
 
-    try:
-        with _handle_termination_signals():
-            executable = find_agy()
-            env = agy_environment(args.proxy, args.direct)
-            with tempfile.TemporaryDirectory(prefix="agq-") as temporary:
-                workspace = Path(temporary).resolve()
-                while True:
-                    try:
-                        usage, credits = query(executable, workspace, env, interactive=interactive, include_credits=include_credits)
-                    except QueryError as error:
-                        print(f"agq: {error}", file=sys.stderr)
-                        if interval is None:
-                            return 1
+    with _handle_termination_signals() as term_state:
+        try:
+            executable = find_agy(lang=lang)
+            while True:
+                if term_state.signum is not None:
+                    return 128 + term_state.signum
+
+                targets = resolve_targets(
+                    profile_filter=args.profile,
+                    force_system=args.system,
+                    lang=lang,
+                )
+                results = _fetch_with_spinner(
+                    executable,
+                    targets,
+                    proxy=args.proxy,
+                    direct=args.direct,
+                    interactive=interactive,
+                    include_credits=include_credits,
+                    lang=lang,
+                    show_spinner=show_spinner,
+                    cancel_event=term_state.cancel_event,
+                )
+
+                if term_state.signum is not None:
+                    return 128 + term_state.signum
+
+                if len(results) == 1 and not results[0].ok:
+                    if args.json and interval is not None:
+                        payload = _to_json_payload(results)
+                        print(json.dumps(payload, ensure_ascii=True), flush=True)
                     else:
-                        if args.json:
-                            payload = {"usage": asdict(usage), "credits": asdict(credits) if credits else None}
-                            print(json.dumps(payload, indent=2 if interval is None else None), flush=True)
-                        else:
-                            if interval is not None and sys.stdout.isatty() and os.name != "nt":
-                                sys.stdout.write("\033[2J\033[H")
-                            print(_dashboard(usage, credits, include_credits, interval), flush=True)
-                        if interval is None:
-                            return 0
-                    time.sleep(interval)
-    except BrokenPipeError:
-        _silence_broken_stdout()
-        return 0
-    except _TerminationSignal as terminated:
-        return 128 + terminated.signum
-    except (QueryError, OSError) as error:
-        print(f"agq: {error}", file=sys.stderr)
-        return 1
-    except KeyboardInterrupt:
-        return 0 if interval is not None else 130
+                        _safe_print(f"agq: {results[0].error}", stream=sys.stderr)
+                    if interval is None:
+                        return 1
+                else:
+                    has_error = any(not res.ok for res in results)
+                    if args.json:
+                        payload = _to_json_payload(results)
+                        print(
+                            json.dumps(payload, ensure_ascii=True, indent=2 if interval is None else None),
+                            flush=True,
+                        )
+                    else:
+                        if interval is not None and sys.stdout.isatty() and os.name != "nt":
+                            sys.stdout.write("\033[2J\033[H")
+                        _safe_print(
+                            _render_results_dashboard(
+                                results,
+                                include_credits=include_credits,
+                                interval=interval,
+                                lang=lang,
+                            ),
+                            flush=True,
+                        )
+                    if interval is None:
+                        return 1 if has_error else 0
+
+                if term_state.cancel_event.wait(interval):
+                    if term_state.signum is not None:
+                        return 128 + term_state.signum
+                    return 0
+        except BrokenPipeError:
+            _silence_broken_stdout()
+            return 0
+        except QueryCancelled:
+            terminate_active_processes()
+            if term_state.signum is not None:
+                return 128 + term_state.signum
+            return 0 if interval is not None else 130
+        except (QueryError, ValueError, OSError) as error:
+            if term_state.signum is not None:
+                return 128 + term_state.signum
+            msg = _safe_os_error_message(error, lang) if isinstance(error, OSError) else str(error)
+            _safe_print(f"agq: {msg}", stream=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            term_state.cancel_event.set()
+            terminate_active_processes()
+            return 0 if interval is not None else 130

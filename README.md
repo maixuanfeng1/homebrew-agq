@@ -1,8 +1,8 @@
 # agq
 
-Check model quotas, reset times, and AI Credits for your signed-in Google Antigravity CLI account. `agq` is an independent tool that reads the official `agy` commands. [Model quota command](https://antigravity.google/docs/cli/commands/usage) · [AI Credits command](https://antigravity.google/docs/cli/commands/credits)
+Check model quotas, reset times, and AI Credits for your Google Antigravity CLI accounts — with automatic English/Chinese UI detection and optional multi-account support. `agq` is an independent tool that reads the official `agy` commands. [Model quota command](https://antigravity.google/docs/cli/commands/usage) · [AI Credits command](https://antigravity.google/docs/cli/commands/credits)
 
-`agq` 在终端展示当前 Antigravity 账号的模型剩余额度、重置倒计时和 AI Credits 余额。登录由官方 `agy` 管理，`agq` 读取 CLI 的查询结果。
+`agq` 在终端展示 Google Antigravity 账号的模型剩余额度、重置倒计时和 AI Credits 余额，支持根据系统语言自动切换中英文界面，并支持单账号与隔离多账号同屏并发查询。登录完全由官方 `agy` 管理，`agq` 仅读取官方 CLI 查询结果。
 
 ## Install / 安装
 
@@ -16,22 +16,6 @@ Homebrew installs `agq` and its Python dependency. Install the official Antigrav
 
 Homebrew 会安装 `agq` 和所需的 Python。首次查询前，先安装并登录官方 `agy`，之后运行 `agq` 即可。
 
-### From a downloaded wheel / 从安装包安装
-
-The Python package supports Python 3.9+. Download the wheel from [GitHub Releases](https://github.com/maixuanfeng1/homebrew-agq/releases) and run this in the directory containing it. pipx creates an isolated environment for `agq` and exposes the command through its app directory. [pipx setup](https://pipx.pypa.io/stable/how-to/install-pipx.html)
-
-Python 安装包支持 Python 3.9 及以上版本。从 [GitHub Releases](https://github.com/maixuanfeng1/homebrew-agq/releases) 下载 wheel 文件后，在对应目录执行下面的命令。pipx 会为 `agq` 创建独立环境，并把命令放到 pipx 的应用目录。
-
-```sh
-pipx install ./agq_cli-0.1.1-py3-none-any.whl
-```
-
-If you already use a Python virtual environment, you can install the wheel there with pip. 如果已在使用 Python 虚拟环境，可以用 pip 安装。
-
-```sh
-python -m pip install ./agq_cli-0.1.1-py3-none-any.whl
-```
-
 ### From source / 从源码安装
 
 Run this in the project directory. 在仓库目录执行下面的命令。
@@ -40,26 +24,72 @@ Run this in the project directory. 在仓库目录执行下面的命令。
 pipx install .
 ```
 
+Or install into an existing Python virtual environment (Python 3.9+): 或在现有 Python 虚拟环境中安装（需要 Python 3.9+）：
+
+```sh
+python -m pip install .
+```
+
 ## Usage / 用法
 
 ```sh
-agq                       # Quota dashboard / 额度总览
+agq                       # Quota dashboard (auto-detects locale & isolated profiles) / 实时额度总览
+agq -P work               # Query one named profile / 只查询指定账号
+agq --system              # Query only the default system agy account / 仅查本机默认 agy 账号
+agq --lang zh             # Force Chinese UI (auto | en | zh) / 强制中文输出
+agq --lang en             # Force English UI / 强制英文输出
 agq --watch 300           # Refresh every five minutes / 每五分钟刷新
 agq --json --no-credits   # Machine-readable quota only / 仅输出配额 JSON
 agq --print-mode          # Query via agy print mode / 使用非交互模式
 ```
 
-`--watch` defaults to 300 seconds with a minimum of 60 seconds. Combined with `--json`, it emits one JSON object per successful refresh. The `credits` field is `null` when skipped or unavailable. JSON can include the signed-in account identifier.
+`--watch` defaults to 300 seconds (minimum 60s, maximum 86400s). Combined with `--json`, it emits one ASCII-safe JSON object per refresh (including an `error` field if a single-account refresh fails). Single-account JSON uses `{"usage": ..., "credits": ...}`; multi-account JSON emits `{"accounts": [...]}`.
 
-`--watch` 默认每 300 秒刷新，最小间隔 60 秒。与 `--json` 一起使用时，每次成功查询输出一行 JSON。跳过 Credits 或无法获取余额时，其值为 `null`。分享输出前可以删除账号标识。
+`--watch` 默认每 300 秒刷新（最小 60 秒，最大 86400 秒）。与 `--json` 一起使用时，每次刷新输出一行 ASCII 安全 JSON（单账号单次失败也会输出包含 `error` 字段的 JSON 记录）。单账号输出 `{"usage": ..., "credits": ...}`，多账号输出 `{"accounts": [...]}`。
+
+## Language detection / 语言自动切换
+
+`agq` automatically chooses Chinese (`zh`) or English (`en`) in this order:
+
+`agq` 按以下优先级自动选择中文或英文界面：
+
+1. `--lang zh` / `--lang en`
+2. `AGQ_LANG` environment variable / 环境变量
+3. `LC_ALL` (takes strict POSIX precedence when set), then `LC_MESSAGES`, `LANGUAGE`, `LANG`
+4. OS locale (macOS `AppleLanguages`, Python locale, Windows UI language) / 系统首选语言（兼容 macOS 终端未设置中文 `LANG` 或为 `C.UTF-8` 的情况以及 Windows 系统语言）
+
+## Multi-account profiles / 多账号支持
+
+With no extra setup (and no T3 Code isolated profiles present), `agq` queries your default signed-in `agy` account. When isolated accounts are available, `agq` queries them in parallel and shows them on one screen:
+
+在没有自定义多账号配置或 T3 Code 隔离实例时，`agq` 直接查询本机默认 `agy` 账号；当检测到隔离多账号时，会自动并发查询并同屏展示：
+
+- **Custom profiles file / 自定义配置文件**: create `~/.config/agq/profiles.json` (or set `AGQ_CONFIG`). Relative paths are resolved relative to the config file's directory:
+
+```json
+{
+  "profiles": [
+    {
+      "name": "work",
+      "token_file": "tokens/work-oauth-token"
+    },
+    {
+      "name": "personal",
+      "gemini_home": "~/.config/agq/homes/personal"
+    }
+  ]
+}
+```
+
+- **T3 Code isolated instances / T3 Code 隔离实例自动发现**: if you run multiple Antigravity provider instances in T3 Code with file token storage (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`), `agq` automatically discovers enabled instances from `~/.t3/userdata/settings.json` that have isolated OAuth token files. For each isolated query, `agq` reads the source token file (also reading its `id_token_email` for display), copies it into a temporary private staging directory (`0700` dir / `0600` file on POSIX; user-private `%LOCALAPPDATA%\agq\tmp` with restricted ACL on Windows), and deletes the temporary directory immediately after the query without modifying your live T3 Code data. Set `AGQ_NO_T3=1` or pass `--system` to opt out.
+
+  如果你在 T3 Code 中为多个 Antigravity 实例开启了文件凭证隔离（`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`），`agq` 会自动读取 `~/.t3/userdata/settings.json` 发现已启用的隔离实例；查询时会只读复制源 OAuth 凭证（并读取 `id_token_email` 用于展示）到一个临时私有目录（POSIX 为 `0700`/`0600` 权限，Windows 使用当前用户私有目录并收紧 ACL），查询结束立即删除，不修改 T3 Code 正在运行的目录。可通过 `AGQ_NO_T3=1` 或 `--system` 关闭。
 
 ## Platform and network / 平台与网络
 
 - **macOS and Linux** use the official interactive quota panel by default. Terminal panel parsing has been tested with `agy 1.5.21` on macOS. Use `--print-mode` to query the official headless output.
 - **Windows** defaults to print mode. Native Windows querying has yet to be verified. Print mode requires `agy` to return a JSON result for its built-in command.
-- `agq` passes the current environment to `agy`. Use `--proxy URL` to set a proxy for the child process (prefer environment variables like `HTTPS_PROXY` if your proxy URL includes credentials, so they stay out of process arguments; existing `NO_PROXY` still applies) or `--direct` to clear its HTTP, HTTPS, general, gRPC, and SOCKS proxy environment variables.
-
-此版本使用当前 `agy` 登录的单个账号。macOS 已实测，Linux 使用同一套终端查询逻辑，Windows 使用非交互模式且尚未实测。遇到登录或配额错误时，可以在官方 `agy` 中手动运行 `/usage` 核对。
+- `agq` passes the current environment to `agy`. Use `--proxy URL` to set a proxy for the child process or `--direct` to clear its HTTP, HTTPS, general, gRPC, and SOCKS proxy environment variables. If your proxy URL contains credentials, prefer setting `HTTPS_PROXY` in the environment instead of `--proxy` so credentials do not appear in process arguments.
 
 ## License / 许可证
 
