@@ -3,8 +3,8 @@ class Agq < Formula
   homepage "https://github.com/maixuanfeng1/homebrew-agq"
   url "https://github.com/maixuanfeng1/homebrew-agq.git",
       using:    :git,
-      tag:      "v0.1.0",
-      revision: "84754f87a6622b3e4a86319358ae121cfc471916"
+      tag:      "v0.1.1",
+      revision: "156beed3b4f6c3d7a8b822407e0eff60ff57343d"
   license "MIT"
 
   depends_on "python@3.15"
@@ -22,7 +22,7 @@ class Agq < Formula
 
       raise SystemExit(main())
     PYTHON
-    (bin/"agq").write_env_script python, %("#{launcher}"), {}
+    (bin/"agq").write_env_script python, %Q("#{launcher}"), {}
   end
 
   def caveats
