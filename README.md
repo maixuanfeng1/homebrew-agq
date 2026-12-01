@@ -6,15 +6,33 @@ Check model quotas, reset times, and AI Credits for your signed-in Google Antigr
 
 ## Install / 安装
 
-1. Install the official Antigravity CLI, run `agy`, and sign in. Verify that `/usage` works in the CLI. [Antigravity CLI setup](https://antigravity.google/docs/getting-started?tab=cli)
-2. With Python 3.9+ and pipx installed, run this from the project directory. [pipx](https://pipx.pypa.io/stable/)
+Install the official Antigravity CLI, run `agy`, and sign in. Verify that `/usage` works in the CLI. `agq` supports Python 3.9+. [Antigravity CLI setup](https://antigravity.google/docs/getting-started?tab=cli)
 
-   ```sh
-   pipx install .
-   agq
-   ```
+先安装并登录官方 `agy`，确认可以在其中运行 `/usage`。`agq` 支持 Python 3.9 及以上版本。
 
-先安装并登录官方 `agy`，确认在其中可以执行 `/usage`。然后进入本仓库目录运行上述命令。下载了 wheel 的用户可以将 `.` 换成 `.whl` 文件路径。`agq` 的运行只依赖 Python 标准库和 `agy`。
+### From a downloaded wheel / 从安装包安装
+
+Run this in the directory containing the downloaded wheel. pipx creates an isolated environment for `agq` and exposes the command through its app directory. [pipx setup](https://pipx.pypa.io/stable/how-to/install-pipx.html)
+
+在 wheel 文件所在目录执行下面的命令。pipx 会为 `agq` 创建独立环境，并把命令放到 pipx 的应用目录。
+
+```sh
+pipx install ./agq_cli-0.1.0-py3-none-any.whl
+```
+
+If you already use a Python virtual environment, you can install the wheel there with pip. 如果已在使用 Python 虚拟环境，可以用 pip 安装。
+
+```sh
+python -m pip install ./agq_cli-0.1.0-py3-none-any.whl
+```
+
+### From source / 从源码安装
+
+Run this in the project directory. 在仓库目录执行下面的命令。
+
+```sh
+pipx install .
+```
 
 ## Usage / 用法
 
