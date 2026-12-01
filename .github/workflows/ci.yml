@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.11"
+          - os: macos-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run unit tests
+        env:
+          PYTHONPATH: src
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -W default -m unittest discover -s tests -v
+
+  package-and-formula:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+      - name: Smoke-test built wheel in isolated venv
+        run: |
+          python -m venv .smoke-venv
+          .smoke-venv/bin/pip install dist/*.whl
+          EXPECTED=$(python -c 'import pathlib, re; print(re.search(r"__version__\s*=\s*\"([^\"]+)\"", pathlib.Path("src/agq/__init__.py").read_text())[1])')
+          ACTUAL=$(.smoke-venv/bin/agq --version)
+          test "$ACTUAL" = "agq $EXPECTED"
+          .smoke-venv/bin/agq --help >/dev/null
+      - name: Validate Homebrew Formula syntax and tag revision
+        run: |
+          ruby -c Formula/agq.rb
+          python - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          formula = pathlib.Path("Formula/agq.rb").read_text()
+          tag_match = re.search(r'tag:\s+"([^"]+)"', formula)
+          rev_match = re.search(r'revision:\s+"([0-9a-f]{40})"', formula)
+          if not tag_match or not rev_match:
+              sys.exit("Formula/agq.rb must declare both tag and 40-char revision.")
+          tag, rev = tag_match[1], rev_match[1]
+          probe = subprocess.run(
+              ["git", "rev-parse", "--verify", f"{tag}^{{commit}}"],
+              capture_output=True, text=True,
+          )
+          if probe.returncode == 0:
+              resolved = probe.stdout.strip()
+              if resolved != rev:
+                  sys.exit(f"Formula revision {rev} does not match tag {tag} ({resolved}).")
+          print(f"Formula check OK (tag={tag}, revision={rev})")
+          PY
