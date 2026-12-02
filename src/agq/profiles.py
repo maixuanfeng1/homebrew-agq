@@ -6,11 +6,11 @@ import json
 import os
 import re
 import stat
-import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
+from uuid import uuid4
 
 from .i18n import t
 
@@ -57,16 +57,45 @@ def _safe_expand_path(raw: str, *, base_dir: Path | None = None) -> Path | None:
     return expanded
 
 
-def _is_within_root(candidate: Path, trusted_root: Path) -> bool:
+def _open_trusted_file(path: Path, trusted_root: Path) -> int:
+    # Anchor outside the T3 tree so a symlink in the tree cannot redefine its root.
     try:
-        if candidate.is_symlink():
-            return False
-        resolved_candidate = candidate.resolve()
-        resolved_root = trusted_root.resolve()
-        resolved_candidate.relative_to(resolved_root)
-        return True
-    except (OSError, ValueError, RuntimeError):
-        return False
+        parts = (trusted_root.name, *path.relative_to(trusted_root).parts)
+    except ValueError:
+        raise OSError("Path escapes the trusted directory") from None
+    if len(parts) < 2 or ".." in parts:
+        raise OSError("Path escapes the trusted directory")
+    try:
+        anchor = trusted_root.parent.resolve(strict=True)
+    except RuntimeError:
+        raise OSError("Could not resolve the trusted directory's parent") from None
+    if os.name == "nt":
+        from ._windows import open_trusted_file
+
+        return open_trusted_file(anchor, parts)
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as stack:
+        parent = os.open(anchor, directory_flags)
+        stack.callback(os.close, parent)
+        for part in parts[:-1]:
+            parent = os.open(part, directory_flags, dir_fd=parent)
+            stack.callback(os.close, parent)
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+
+
+@contextlib.contextmanager
+def _open_regular_file(path: Path, trusted_root: Path | None) -> Iterator[int]:
+    if trusted_root is None:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+    else:
+        fd = _open_trusted_file(path, trusted_root)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Path is not a regular file")
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def _read_regular_file_bytes(
@@ -75,19 +104,8 @@ def _read_regular_file_bytes(
     max_bytes: int = _MAX_JSON_BYTES,
     trusted_root: Path | None = None,
 ) -> bytes:
-    if trusted_root is not None and not _is_within_root(path, trusted_root):
-        raise OSError("Token path escapes trusted profile directory")
-    flags = os.O_RDONLY
-    if hasattr(os, "O_BINARY"):
-        flags |= os.O_BINARY
-    if trusted_root is not None and hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(path, flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError("Token path is not a regular file")
-        if st.st_size > max_bytes:
+    with _open_regular_file(path, trusted_root) as fd:
+        if os.fstat(fd).st_size > max_bytes:
             raise OSError("Token file exceeds maximum supported size")
         chunks: list[bytes] = []
         total = 0
@@ -100,16 +118,14 @@ def _read_regular_file_bytes(
                 raise OSError("Token file exceeds maximum supported size")
             chunks.append(chunk)
         return b"".join(chunks)
-    finally:
-        os.close(fd)
 
 
-def _read_json_file(path: Path, *, max_bytes: int = _MAX_JSON_BYTES) -> object:
-    raw_bytes = _read_regular_file_bytes(path, max_bytes=max_bytes)
+def _read_json_file(path: Path, *, trusted_root: Path | None = None) -> object:
+    raw_bytes = _read_regular_file_bytes(path, trusted_root=trusted_root)
     return json.loads(raw_bytes.decode("utf-8"))
 
 
-def _parse_enabled(value: object, *, default: bool) -> bool:
+def _parse_enabled(value: object, *, default: bool) -> bool | None:
     if value is None:
         return default
     if isinstance(value, bool):
@@ -120,7 +136,7 @@ def _parse_enabled(value: object, *, default: bool) -> bool:
             return False
         if low in ("true", "1", "yes", "on"):
             return True
-    return default
+    return None
 
 
 @dataclass(frozen=True)
@@ -147,7 +163,13 @@ def default_config_path() -> Path:
         if expanded is not None:
             return expanded / "agq" / "profiles.json"
     primary = Path.home() / ".config" / "agq" / "profiles.json"
-    if _safe_is_file(primary) or os.name != "nt":
+    if os.name != "nt":
+        return primary
+    try:
+        primary.lstat()
+    except FileNotFoundError:
+        pass
+    else:
         return primary
     appdata = os.environ.get("APPDATA")
     if appdata:
@@ -184,12 +206,12 @@ def discover_config_profiles(config_path: Path | None = None, *, lang: str = "en
     """Load user-defined isolated profiles from ~/.config/agq/profiles.json."""
     explicit_override = config_path is None and bool(os.environ.get("AGQ_CONFIG"))
     path = config_path or default_config_path()
-    if not _safe_is_file(path):
-        if explicit_override:
-            raise ValueError(t("config_invalid", lang))
-        return []
     try:
         raw = _read_json_file(path)
+    except FileNotFoundError:
+        if not explicit_override and not path.is_symlink():
+            return []
+        raise ValueError(t("config_invalid", lang)) from None
     except (OSError, ValueError, RecursionError, UnicodeDecodeError):
         raise ValueError(t("config_invalid", lang)) from None
 
@@ -199,78 +221,100 @@ def discover_config_profiles(config_path: Path | None = None, *, lang: str = "en
 
     base_dir = path.parent
     profiles: list[Profile] = []
-    for item in items:
+    for index, item in enumerate(items, start=1):
         if not isinstance(item, dict):
-            continue
-        if not _parse_enabled(item.get("enabled"), default=True):
+            raise ValueError(t("config_entry_invalid", lang, index=index))
+        enabled = _parse_enabled(item.get("enabled"), default=True)
+        if enabled is None:
+            raise ValueError(t("config_entry_invalid", lang, index=index))
+        if not enabled:
             continue
         name = sanitize_label(item.get("name"))
         raw_token = item.get("token_file") or item.get("token_path")
         raw_home = item.get("gemini_home")
         token_path: Path | None = None
-        if isinstance(raw_token, str) and raw_token.strip():
+        if "token_file" in item or "token_path" in item:
+            if not isinstance(raw_token, str) or not raw_token.strip() or "\0" in raw_token:
+                raise ValueError(t("config_entry_invalid", lang, index=index))
             token_path = _safe_expand_path(raw_token, base_dir=base_dir)
-        elif isinstance(raw_home, str) and raw_home.strip():
+        elif isinstance(raw_home, str) and raw_home.strip() and "\0" not in raw_home:
             home_path = _safe_expand_path(raw_home, base_dir=base_dir)
             if home_path is not None:
                 token_path = home_path / "antigravity-cli" / "antigravity-oauth-token"
         if not name or token_path is None:
-            continue
+            raise ValueError(t("config_entry_invalid", lang, index=index))
         exists = _safe_is_file(token_path)
         profiles.append(
             Profile(
                 name=name,
                 source="config",
-                token_path=token_path if exists else None,
-                account_hint=read_token_email(token_path) if exists else None,
+                token_path=token_path,
                 missing_token=not exists,
             )
         )
     return profiles
 
 
-def discover_t3_profiles(t3_userdata: Path | None = None) -> list[Profile]:
+def discover_t3_profiles(t3_userdata: Path | None = None, *, lang: str = "en") -> list[Profile]:
     """Discover enabled T3 Code Antigravity provider instances with isolated token storage."""
     if os.environ.get("AGQ_NO_T3") == "1":
         return []
     base = t3_userdata or (Path.home() / ".t3" / "userdata")
+    trusted_root = t3_userdata or base.parent
     settings_path = base / "settings.json"
-    if not _safe_is_file(settings_path):
-        return []
     try:
-        settings = _read_json_file(settings_path)
-    except (OSError, ValueError, RecursionError, UnicodeDecodeError):
+        settings = _read_json_file(settings_path, trusted_root=trusted_root)
+    except FileNotFoundError:
         return []
+    except (OSError, ValueError, RecursionError):
+        raise ValueError(t("t3_config_invalid", lang)) from None
 
-    instances = settings.get("providerInstances") if isinstance(settings, dict) else None
+    instances = settings.get("providerInstances", {}) if isinstance(settings, dict) else None
     if not isinstance(instances, dict):
-        return []
+        raise ValueError(t("t3_config_invalid", lang))
 
     providers_root = base / "providers" / "antigravity"
-    raw_entries: list[tuple[str, str, Path, Path, bool]] = []
+    raw_entries: list[tuple[str, str, Path, bool]] = []
     name_counts: dict[str, int] = {}
 
     for instance_id, cfg in instances.items():
-        if not isinstance(instance_id, str) or not isinstance(cfg, dict):
+        if not isinstance(cfg, dict):
+            raise ValueError(t("t3_config_invalid", lang))
+        if cfg.get("driver") != "antigravity":
             continue
-        if cfg.get("driver") != "antigravity" or not _parse_enabled(cfg.get("enabled"), default=False):
+        enabled = _parse_enabled(cfg.get("enabled"), default=False)
+        if enabled is None:
+            raise ValueError(t("t3_config_invalid", lang))
+        if not enabled:
             continue
         safe_id = sanitize_label(instance_id)
         if not safe_id:
-            continue
-        digest = hashlib.sha256(instance_id.encode("utf-8")).hexdigest()
+            raise ValueError(t("t3_config_invalid", lang))
+        try:
+            digest = hashlib.sha256(instance_id.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError:
+            raise ValueError(t("t3_config_invalid", lang)) from None
         instance_dir = providers_root / digest
         token_path = instance_dir / "antigravity-acp" / "antigravity-oauth-token"
-        exists = _safe_is_file(token_path) and _is_within_root(token_path, instance_dir)
+        try:
+            with _open_regular_file(token_path, trusted_root):
+                pass
+            missing = False
+        except FileNotFoundError:
+            missing = True
+        except OSError:
+            # Keep blocked paths as isolated targets so a rejected path never
+            # turns into an implicit query against the system account.
+            missing = False
         display_name = sanitize_label(cfg.get("displayName")) or safe_id
         key = display_name.lower()
         name_counts[key] = name_counts.get(key, 0) + 1
-        raw_entries.append((safe_id, display_name, instance_dir, token_path, exists))
+        raw_entries.append((instance_id, display_name, token_path, missing))
 
     profiles: list[Profile] = []
-    for safe_id, display_name, instance_dir, token_path, exists in raw_entries:
+    for instance_id, display_name, token_path, missing in raw_entries:
         final_name = (
-            f"{display_name} ({safe_id})"
+            f"{display_name} ({sanitize_label(instance_id)})"
             if name_counts.get(display_name.lower(), 0) > 1
             else display_name
         )
@@ -278,11 +322,10 @@ def discover_t3_profiles(t3_userdata: Path | None = None) -> list[Profile]:
             Profile(
                 name=final_name,
                 source="t3",
-                token_path=token_path if exists else None,
-                account_hint=read_token_email(token_path, trusted_root=instance_dir) if exists else None,
-                missing_token=not exists,
-                instance_id=safe_id,
-                trusted_root=instance_dir,
+                token_path=None if missing else token_path,
+                missing_token=missing,
+                instance_id=instance_id,
+                trusted_root=trusted_root,
             )
         )
     return profiles
@@ -293,12 +336,17 @@ def discover_profiles(
     config_path: Path | None = None,
     t3_userdata: Path | None = None,
     include_unready_t3: bool = False,
+    instance_filter: str | None = None,
     lang: str = "en",
 ) -> list[Profile]:
     """Combine user-configured profiles and T3 Code isolated profiles (config takes precedence)."""
     configured = discover_config_profiles(config_path, lang=lang)
-    t3_profiles = discover_t3_profiles(t3_userdata)
+    t3_profiles = discover_t3_profiles(t3_userdata, lang=lang)
 
+    if instance_filter is not None:
+        id_matches = [p for p in t3_profiles if p.instance_id and p.instance_id.lower() == instance_filter]
+        if id_matches:
+            return id_matches
     merged: list[Profile] = list(configured)
     configured_names = {p.name.lower() for p in configured if p.name}
     if include_unready_t3 or any(not p.missing_token for p in t3_profiles):
@@ -329,6 +377,7 @@ def resolve_targets(
             config_path=config_path,
             t3_userdata=t3_userdata,
             include_unready_t3=True,
+            instance_filter=needle,
             lang=lang,
         )
         # Prefer exact instance_id match first so display names cannot shadow an instance ID.
@@ -364,42 +413,29 @@ def resolve_targets(
     return [Profile(name=None, source="system")]
 
 
-def _windows_private_temp_base() -> str | None:
-    if os.name != "nt":
-        return None
-    local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
-    if not local_app_data:
-        return None
-    base = Path(local_app_data) / "agq" / "tmp"
-    try:
-        base.mkdir(parents=True, exist_ok=True)
-    except OSError:
-        return None
-    return str(base)
+@contextlib.contextmanager
+def _temporary_workspace(*, isolated: bool) -> Iterator[Path]:
+    if os.name != "nt" or not isolated:
+        with tempfile.TemporaryDirectory(prefix="agq-") as path:
+            yield Path(path)
+        return
 
+    from ._windows import checked_directory, private_directory
 
-def _restrict_windows_acl(target: Path) -> None:
-    if os.name != "nt":
-        return
-    username = (os.environ.get("USERNAME") or "").strip()
-    domain = (os.environ.get("USERDOMAIN") or "").strip()
-    principal = f"{domain}\\{username}" if domain and username else username
-    if not principal:
-        return
-    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
-    icacls = Path(system_root) / "System32" / "icacls.exe"
-    if not icacls.is_file():
-        return
-    try:
-        subprocess.run(
-            [str(icacls), str(target), "/inheritance:r", "/grant:r", f"{principal}:(OI)(CI)F"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-            check=False,
-        )
-    except OSError:
-        pass
+    base = Path(os.environ.get("LOCALAPPDATA", ""))
+    if not base.is_absolute() or ".." in base.parts:
+        raise OSError("LOCALAPPDATA must identify the user profile's local app data directory")
+    # Pin the existing ancestors as well as our application directories.
+    with contextlib.ExitStack() as stack:
+        for parent in reversed((base, *base.parents)):
+            stack.enter_context(checked_directory(parent))
+        for part in ("agq", "tmp"):
+            base /= part
+            base.mkdir(exist_ok=True)
+            parent_handle = stack.enter_context(checked_directory(base))
+        path = base / f"agq-{uuid4().hex}"
+        with private_directory(path, parent_handle):
+            yield path
 
 
 def _write_private_file(path: Path, content: bytes) -> None:
@@ -407,10 +443,8 @@ def _write_private_file(path: Path, content: bytes) -> None:
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
     fd = os.open(path, flags, 0o600)
-    try:
-        os.write(fd, content)
-    finally:
-        os.close(fd)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(content)
     if os.name != "nt":
         os.chmod(path, 0o600)
 
@@ -424,13 +458,9 @@ def staged_profile_env(
     metadata: dict[str, str | None] | None = None,
 ) -> Iterator[tuple[dict[str, str], Path]]:
     """Create a temporary workspace and, for isolated profiles, a staged HOME/GEMINI_HOME."""
-    temp_base = _windows_private_temp_base() if token_path is not None else None
-    with tempfile.TemporaryDirectory(prefix="agq-", dir=temp_base) as tmp_root_str:
-        tmp_root = Path(tmp_root_str)
+    with _temporary_workspace(isolated=token_path is not None) as tmp_root:
         if os.name != "nt":
             os.chmod(tmp_root, 0o700)
-        elif token_path is not None:
-            _restrict_windows_acl(tmp_root)
 
         if token_path is None:
             yield {}, tmp_root.resolve()
@@ -455,21 +485,20 @@ def staged_profile_env(
         _write_private_file(dst_token, token_bytes)
 
         # Preserve completed onboarding boolean flags: check profile-local cache first, then system cache.
-        onboarding_candidates: list[Path] = []
+        onboarding_candidates: list[tuple[Path, Path | None]] = []
         if onboarding_source is not None:
-            onboarding_candidates.append(onboarding_source)
+            onboarding_candidates.append((onboarding_source, None))
         else:
-            onboarding_candidates.append(token_path.parent / "cache" / "onboarding.json")
-            onboarding_candidates.append(
-                Path.home() / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
-            )
+            onboarding_candidates.append((token_path.parent / "cache" / "onboarding.json", trusted_root))
+            onboarding_candidates.append((
+                Path.home() / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json",
+                None,
+            ))
 
         onboarding = None
-        for src_onboarding in onboarding_candidates:
-            if not _safe_is_file(src_onboarding):
-                continue
+        for src_onboarding, onboarding_root in onboarding_candidates:
             try:
-                parsed = _read_json_file(src_onboarding)
+                parsed = _read_json_file(src_onboarding, trusted_root=onboarding_root)
             except (OSError, ValueError, RecursionError, UnicodeDecodeError):
                 continue
             if isinstance(parsed, dict) and parsed.get("onboardingComplete") is True:

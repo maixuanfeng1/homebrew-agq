@@ -12,7 +12,7 @@ import threading
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Callable, Mapping, TypeVar
+from typing import TYPE_CHECKING, Callable, Mapping, Protocol, TypeVar
 
 from .i18n import t
 from .quota import (
@@ -37,11 +37,22 @@ class QueryCancelled(QueryError):
 
 
 _MAX_PRINT_OUTPUT_BYTES = 2 * 1024 * 1024
+_CREDITS_TIMEOUT = 5.0
+
+if TYPE_CHECKING:
+    from ._windows import ProcessJob
+
+
+class Cancellation(Protocol):
+    def is_set(self) -> bool: ...
+
+    def wait(self, timeout: float) -> bool: ...
 
 
 class _ManagedProcess:
-    def __init__(self, process: subprocess.Popen) -> None:
+    def __init__(self, process: subprocess.Popen, job: ProcessJob | None) -> None:
         self.process = process
+        self.job = job
         self.lock = threading.Lock()
         self.reaped = False
 
@@ -50,11 +61,11 @@ _ACTIVE_PROCS_LOCK = threading.Lock()
 _ACTIVE_PROCS: set[_ManagedProcess] = set()
 
 
-def _is_cancelled(cancel_event: threading.Event | None) -> bool:
+def _is_cancelled(cancel_event: Cancellation | None) -> bool:
     return cancel_event is not None and cancel_event.is_set()
 
 
-def _sleep_cancelable(seconds: float, cancel_event: threading.Event | None, *, lang: str = "en") -> None:
+def _sleep_cancelable(seconds: float, cancel_event: Cancellation | None, *, lang: str = "en") -> None:
     if cancel_event is None:
         time.sleep(seconds)
         return
@@ -62,23 +73,46 @@ def _sleep_cancelable(seconds: float, cancel_event: threading.Event | None, *, l
         raise QueryCancelled(t("err_cancelled", lang))
 
 
-def _register_process(
-    process: subprocess.Popen,
-    cancel_event: threading.Event | None = None,
-    *,
-    lang: str = "en",
-) -> _ManagedProcess:
-    managed = _ManagedProcess(process)
-    cancelled = False
-    with _ACTIVE_PROCS_LOCK:
-        if _is_cancelled(cancel_event):
-            cancelled = True
-        else:
-            _ACTIVE_PROCS.add(managed)
-    if cancelled:
-        _terminate_and_reap(managed, grace=0.2)
+@contextmanager
+def _owned_process(cmd, *, lang: str, cancel_event: Cancellation | None, **kwargs):
+    if _is_cancelled(cancel_event):
         raise QueryCancelled(t("err_cancelled", lang))
-    return managed
+    job = None
+    process = None
+    managed = None
+    try:
+        try:
+            if os.name == "nt":
+                from ._windows import CREATE_SUSPENDED, ProcessJob
+
+                job = ProcessJob()
+                kwargs["creationflags"] = CREATE_SUSPENDED | subprocess.CREATE_NEW_PROCESS_GROUP
+            else:
+                kwargs["start_new_session"] = True
+            process = subprocess.Popen(cmd, **kwargs)
+            managed = _ManagedProcess(process, job)
+            if job is not None:
+                if _is_cancelled(cancel_event):
+                    raise QueryCancelled(t("err_cancelled", lang))
+                job.start(process.pid)
+        except OSError:
+            raise QueryError(t("err_start", lang)) from None
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.add(managed)
+        if _is_cancelled(cancel_event):
+            raise QueryCancelled(t("err_cancelled", lang))
+        yield managed
+    finally:
+        try:
+            if managed is not None:
+                _terminate_and_reap(managed)
+        finally:
+            if job is not None:
+                job.close()
+            if process is not None:
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close()
 
 
 def _unregister_process(managed: _ManagedProcess) -> None:
@@ -92,10 +126,8 @@ def _signal_managed_nonblocking(managed: _ManagedProcess) -> None:
         if managed.reaped:
             return
         process = managed.process
-        if os.name == "nt":
-            if process.poll() is None:
-                with suppress(OSError):
-                    process.terminate()
+        if managed.job is not None:
+            managed.job.close()
             return
         pgid = process.pid
         if process.poll() is None or _process_group_alive(pgid):
@@ -190,7 +222,7 @@ def query(
     interactive: bool,
     include_credits: bool,
     lang: str = "en",
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
 ) -> tuple[Usage, Credits | None]:
     if _is_cancelled(cancel_event):
         raise QueryCancelled(t("err_cancelled", lang))
@@ -230,13 +262,14 @@ def query(
                 workspace,
                 env,
                 "/credits",
+                timeout=_CREDITS_TIMEOUT,
                 lang=lang,
                 cancel_event=cancel_event,
             )
             credits = credits_from_json(credits_data) or credits_from_panel(credits_text)
         except QueryCancelled:
             raise
-        except QueryError:
+        except (QueryError, OSError, ValueError, RecursionError):
             credits = None
     if _is_cancelled(cancel_event):
         raise QueryCancelled(t("err_cancelled", lang))
@@ -287,36 +320,7 @@ def _process_group_alive(pgid: int) -> bool:
     return True
 
 
-def _kill_windows_tree(pid: int) -> None:
-    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
-    taskkill = Path(system_root) / "System32" / "taskkill.exe"
-    if not taskkill.is_file():
-        return
-    with suppress(OSError, subprocess.TimeoutExpired):
-        subprocess.run(
-            [str(taskkill), "/F", "/T", "/PID", str(pid)],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=2,
-            check=False,
-        )
-
-
 def _terminate_process_group(process: subprocess.Popen, *, grace: float = 0.35) -> None:
-    if os.name == "nt":
-        if process.poll() is None:
-            with suppress(OSError):
-                process.terminate()
-            try:
-                process.wait(timeout=grace)
-            except subprocess.TimeoutExpired:
-                _kill_windows_tree(process.pid)
-                with suppress(OSError):
-                    process.kill()
-                with suppress(subprocess.TimeoutExpired, OSError):
-                    process.wait(timeout=1.0)
-        return
-
     pgid = process.pid
     # Only signal the process group while the child is still running or descendants remain.
     if process.poll() is None or _process_group_alive(pgid):
@@ -354,7 +358,15 @@ def _terminate_and_reap(managed: _ManagedProcess, *, grace: float = 0.35) -> Non
         if managed.reaped:
             return
         try:
-            _terminate_process_group(managed.process, grace=grace)
+            if managed.job is None:
+                _terminate_process_group(managed.process, grace=grace)
+            else:
+                managed.job.close()
+                # Also covers an unassigned, suspended child if Job setup failed.
+                if managed.process.poll() is None:
+                    with suppress(OSError):
+                        managed.process.kill()
+                managed.process.wait()
         finally:
             managed.reaped = True
 
@@ -368,7 +380,7 @@ def _run_print_subprocess(
     timeout: float = 20.0,
     max_bytes: int = _MAX_PRINT_OUTPUT_BYTES,
     lang: str = "en",
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
 ) -> tuple[int, str, str]:
     if _is_cancelled(cancel_event):
         raise QueryCancelled(t("err_cancelled", lang))
@@ -379,18 +391,8 @@ def _run_print_subprocess(
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
+        "bufsize": 0,
     }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    else:
-        popen_kwargs["start_new_session"] = True
-
-    try:
-        process = subprocess.Popen(cmd, **popen_kwargs)
-    except OSError:
-        raise QueryError(t("err_start", lang)) from None
-
-    managed = _register_process(process, cancel_event=cancel_event, lang=lang)
 
     stdout_buf = bytearray()
     stderr_buf = bytearray()
@@ -416,44 +418,30 @@ def _run_print_subprocess(
                 stream.close()
 
     timed_out = False
-    cancelled = False
-    out_thread: threading.Thread | None = None
-    err_thread: threading.Thread | None = None
-    try:
+    with _owned_process(cmd, lang=lang, cancel_event=cancel_event, **popen_kwargs) as managed:
+        process = managed.process
         assert process.stdout is not None and process.stderr is not None
-        out_thread = threading.Thread(target=_drain, args=(process.stdout, stdout_buf), daemon=True)
-        err_thread = threading.Thread(target=_drain, args=(process.stderr, stderr_buf), daemon=True)
-        out_thread.start()
-        err_thread.start()
-
-        deadline = time.monotonic() + timeout
-        while True:
-            if _is_cancelled(cancel_event):
-                cancelled = True
-                break
-            if overflow.is_set():
-                break
-            if process.poll() is not None:
-                break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                break
-            step = min(0.02, remaining)
-            if cancel_event is not None:
-                if cancel_event.wait(step):
-                    cancelled = True
+        readers = [
+            threading.Thread(target=_drain, args=(process.stdout, stdout_buf), daemon=True),
+            threading.Thread(target=_drain, args=(process.stderr, stderr_buf), daemon=True),
+        ]
+        try:
+            for reader in readers:
+                reader.start()
+            deadline = time.monotonic() + timeout
+            while not overflow.is_set() and process.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
                     break
-            else:
-                time.sleep(step)
-    finally:
-        _terminate_and_reap(managed)
-        if out_thread is not None:
-            out_thread.join(timeout=1.0)
-        if err_thread is not None:
-            err_thread.join(timeout=1.0)
+                _sleep_cancelable(min(0.02, remaining), cancel_event, lang=lang)
+        finally:
+            _terminate_and_reap(managed)
+            for reader in readers:
+                if reader.ident is not None:
+                    reader.join(timeout=None if managed.job is not None else 1.0)
 
-    if cancelled:
+    if _is_cancelled(cancel_event):
         raise QueryCancelled(t("err_cancelled", lang))
     if timed_out:
         raise QueryError(t("err_timeout", lang, command=command, seconds=int(timeout)))
@@ -466,13 +454,18 @@ def _run_print_subprocess(
     )
 
 
+def _bounded_json_int(value: str) -> int | None:
+    # Larger integers cannot represent a finite quota or credit amount.
+    return int(value) if len(value.lstrip("-")) <= 309 else None
+
+
 def _extract_json_envelope(stdout: str, command: str, *, lang: str = "en") -> dict:
+    decoder = json.JSONDecoder(parse_int=_bounded_json_int)
     try:
-        envelope = json.loads(stdout)
+        envelope = decoder.decode(stdout)
     except RecursionError:
         raise QueryError(t("err_not_json", lang, command=command)) from None
     except ValueError:
-        decoder = json.JSONDecoder()
         candidates: list[dict] = []
         offset = 0
         for line in stdout.splitlines(keepends=True):
@@ -501,14 +494,16 @@ def _print_command(
     env: dict[str, str],
     command: str,
     *,
+    timeout: float = 20.0,
     lang: str = "en",
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
 ) -> tuple[dict, str]:
     returncode, stdout, stderr = _run_print_subprocess(
         [*arguments, "-p", command, "--output-format", "json"],
         workspace,
         env,
         command,
+        timeout=timeout,
         lang=lang,
         cancel_event=cancel_event,
     )
@@ -551,7 +546,7 @@ def _pty_session(
     env: dict[str, str],
     *,
     lang: str = "en",
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
 ):
     import fcntl
     import pty
@@ -562,32 +557,26 @@ def _pty_session(
         raise QueryCancelled(t("err_cancelled", lang))
 
     master, slave = pty.openpty()
-    managed: _ManagedProcess | None = None
     try:
-        try:
-            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 100, 220, 0, 0))
-            try:
-                process = subprocess.Popen(
-                    arguments,
-                    stdin=slave,
-                    stdout=slave,
-                    stderr=slave,
-                    cwd=workspace,
-                    env={**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"},
-                    start_new_session=True,
-                )
-            except OSError:
-                raise QueryError(t("err_start", lang)) from None
-        finally:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 100, 220, 0, 0))
+        with _owned_process(
+            arguments,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=workspace,
+            env={**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"},
+            lang=lang,
+            cancel_event=cancel_event,
+        ):
+            # The parent must release its PTY slave for EOF to be observable.
             os.close(slave)
-        managed = _register_process(process, cancel_event=cancel_event, lang=lang)
-        try:
+            slave = None
             yield master
-        finally:
-            _terminate_and_reap(managed)
     finally:
-        with suppress(OSError):
-            os.close(master)
+        if slave is not None:
+            os.close(slave)
+        os.close(master)
 
 
 _TERMINAL_REPLIES = {
@@ -641,7 +630,7 @@ def _read_pty_with_eof(
     *,
     complete_lines_only: bool = False,
     final_parse: Callable[[str], T | None] | None = None,
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
     lang: str = "en",
 ) -> tuple[T | None, bool]:
     hard_deadline = time.monotonic() + timeout
@@ -696,7 +685,7 @@ def _read_pty(
     *,
     complete_lines_only: bool = False,
     final_parse: Callable[[str], T | None] | None = None,
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
     lang: str = "en",
 ) -> T | None:
     result, _ = _read_pty_with_eof(
@@ -721,7 +710,7 @@ def _at_prompt(text: str) -> bool | None:
 def _send_slash_command(
     fd: int,
     command: bytes,
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
     *,
     lang: str = "en",
 ) -> None:
@@ -740,7 +729,7 @@ def _query_terminal(
     include_credits: bool,
     *,
     lang: str = "en",
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
 ) -> tuple[Usage, Credits | None]:
     try:
         with _pty_session(arguments, workspace, env, lang=lang, cancel_event=cancel_event) as fd:
@@ -776,7 +765,7 @@ def _query_terminal(
                     credits = _read_pty(
                         fd,
                         credits_from_panel,
-                        timeout=5,
+                        timeout=_CREDITS_TIMEOUT,
                         settle=0.35,
                         complete_lines_only=True,
                         final_parse=credits_from_panel,

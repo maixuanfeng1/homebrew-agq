@@ -32,8 +32,6 @@ def _normalize_lang(value: str | None) -> str | None:
             return "zh"
         if primary.startswith("en") or primary.startswith("english"):
             return "en"
-        if re.match(r"^[a-z]{2,3}(?:[_-]|$)", primary):
-            return "en"
     return None
 
 
@@ -97,9 +95,8 @@ def detect_language(explicit: str | None = None) -> str:
             detected = _normalize_lang(raw)
             if detected:
                 return detected
-            if var != "LANGUAGE" and _is_generic_locale(raw):
-                # Generic locale like C.UTF-8 in a macOS terminal: allow OS language fallback below.
-                continue
+            if var != "LANGUAGE" and not _is_generic_locale(raw):
+                return "en"
 
     # Check macOS AppleLanguages before locale.getlocale() because Python 3.9 maps C.UTF-8 to en_US.
     mac_lang = _macos_system_language()
@@ -130,7 +127,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "window_weekly": "Weekly limit",
         "status_paused": "paused",
         "status_unknown": "unknown",
-        "paused_note": "Paused while weekly limit is exhausted",
+        "paused_note": "This quota window is currently unavailable",
         "credits_label": "AI Credits",
         "credits_unavailable": "Unavailable",
         "credits_not_enabled": "Not enabled",
@@ -148,6 +145,9 @@ MESSAGES: dict[str, dict[str, str]] = {
         "profile_ambiguous": "Profile '{name}' matches multiple accounts ({matches}). Use the exact instance ID.",
         "profile_empty": "--profile cannot be blank.",
         "config_invalid": "Profiles configuration file could not be read or contains invalid JSON.",
+        "config_entry_invalid": "Invalid profile at entry {index}. Set a name and a credential path.",
+        "t3_config_invalid": "T3 Code settings could not be read or contain invalid provider configuration.",
+        "watch_targets_changed": "Query targets changed. Restart agq to use the new settings.",
         "err_interactive_platform": "--interactive requires macOS or Linux. Use --print-mode on this platform.",
         "err_invalid_proxy": "--proxy must be a valid http:// or https:// URL with a hostname.",
         "err_watch_bounds": "--watch must be between 1 and {max_seconds} seconds.",
@@ -180,7 +180,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "window_weekly": "每周限额",
         "status_paused": "停用",
         "status_unknown": "未知",
-        "paused_note": "受周限额耗尽影响，当前暂停",
+        "paused_note": "该额度窗口当前不可用",
         "credits_label": "AI Credits 余额",
         "credits_unavailable": "不可用",
         "credits_not_enabled": "未启用",
@@ -198,6 +198,9 @@ MESSAGES: dict[str, dict[str, str]] = {
         "profile_ambiguous": "账号名 '{name}' 匹配到多个实例（{matches}），请使用精确的实例 ID。",
         "profile_empty": "--profile 不能为空。",
         "config_invalid": "无法读取多账号配置文件，或文件内容不是有效的 JSON。",
+        "config_entry_invalid": "第 {index} 项账号配置无效，请填写名称和凭证路径。",
+        "t3_config_invalid": "无法读取 T3 Code 设置，或其中的服务商配置无效。",
+        "watch_targets_changed": "查询账号已变更。请重新启动 agq 以应用新设置。",
         "err_interactive_platform": "--interactive 仅支持 macOS 和 Linux，当前平台请使用 --print-mode。",
         "err_invalid_proxy": "--proxy 必须是包含主机名的有效 http:// 或 https:// 地址。",
         "err_watch_bounds": "--watch 刷新间隔必须在 1 到 {max_seconds} 秒之间。",

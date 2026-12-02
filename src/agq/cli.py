@@ -10,12 +10,12 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from . import __version__
-from .agy import QueryCancelled, QueryError, agy_environment, find_agy, query, terminate_active_processes
+from .agy import Cancellation, QueryCancelled, QueryError, agy_environment, find_agy, query, terminate_active_processes
 from .i18n import detect_language, format_reset_label, t
 from .profiles import Profile, resolve_targets, sanitize_label, staged_profile_env
 from .quota import Credits, Usage, Window, iso_reset_time
@@ -49,8 +49,24 @@ class TargetResult:
 
 class _TerminationState:
     def __init__(self) -> None:
-        self.cancel_event = threading.Event()
         self.signum: int | None = None
+
+    def is_set(self) -> bool:
+        return self.signum is not None
+
+    def wait(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while not self.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
+        return True
+
+    def exit_code(self, *, watching: bool) -> int:
+        if self.signum is None or self.signum == signal.SIGINT:
+            return 0 if watching else 130
+        return 128 + self.signum
 
 
 def _validate_proxy(value: str) -> str | None:
@@ -286,12 +302,11 @@ def _handle_termination_signals():
     handled: list[tuple[int, object]] = []
 
     def _record_termination(signum: int, _frame: object) -> None:
-        # Never raise inside a signal handler: avoids Future lock deadlocks and Popen orphan races.
+        # Recording the signal must not acquire locks or interrupt process setup.
         if state.signum is None:
             state.signum = signum
-        state.cancel_event.set()
 
-    for name in ("SIGTERM", "SIGHUP"):
+    for name in ("SIGINT", "SIGTERM", "SIGHUP"):
         sig = getattr(signal, name, None)
         if sig is None:
             continue
@@ -338,7 +353,7 @@ def _fetch_one(
     interactive: bool,
     include_credits: bool,
     lang: str,
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
 ) -> TargetResult:
     if cancel_event is not None and cancel_event.is_set():
         raise QueryCancelled(t("err_cancelled", lang))
@@ -355,6 +370,8 @@ def _fetch_one(
             trusted_root=profile.trusted_root,
             metadata=metadata,
         ) as (extra_env, workspace):
+            if metadata.get("account_hint"):
+                profile = replace(profile, account_hint=metadata["account_hint"])
             if cancel_event is not None and cancel_event.is_set():
                 raise QueryCancelled(t("err_cancelled", lang))
             env = agy_environment(proxy, direct, extra_env=extra_env)
@@ -369,9 +386,8 @@ def _fetch_one(
             )
         if usage.account:
             usage.account = sanitize_label(usage.account, max_len=254)
-        fresh_hint = metadata.get("account_hint") or profile.account_hint
-        if not usage.account and fresh_hint:
-            usage.account = sanitize_label(fresh_hint, max_len=254)
+        if not usage.account and profile.account_hint:
+            usage.account = sanitize_label(profile.account_hint, max_len=254)
         return TargetResult(profile=profile, usage=usage, credits=credits)
     except QueryCancelled:
         raise
@@ -400,7 +416,7 @@ def _fetch_all(
     interactive: bool,
     include_credits: bool,
     lang: str,
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
 ) -> list[TargetResult]:
     if len(targets) == 1:
         return [
@@ -457,8 +473,6 @@ def _fetch_all(
                         error_code="unexpected_error",
                     )
     except KeyboardInterrupt:
-        if cancel_event is not None:
-            cancel_event.set()
         terminate_active_processes()
         pool.shutdown(wait=True, cancel_futures=True)
         raise
@@ -481,7 +495,7 @@ def _fetch_with_spinner(
     include_credits: bool,
     lang: str,
     show_spinner: bool,
-    cancel_event: threading.Event | None = None,
+    cancel_event: Cancellation | None = None,
 ) -> list[TargetResult]:
     if not show_spinner:
         return _fetch_all(
@@ -566,6 +580,12 @@ def _to_json_payload(results: list[TargetResult]) -> dict:
     return {"accounts": accounts}
 
 
+def _target_identity(profile: Profile) -> tuple[str, str | None, object]:
+    return profile.source, profile.instance_id or profile.name, (
+        profile.token_path if profile.source == "config" else None
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="agq",
@@ -631,29 +651,46 @@ def main(argv: list[str] | None = None) -> int:
     with _handle_termination_signals() as term_state:
         try:
             executable = find_agy(lang=lang)
+            previous_targets: list[Profile] = []
             while True:
-                if term_state.signum is not None:
-                    return 128 + term_state.signum
+                if term_state.is_set():
+                    return term_state.exit_code(watching=interval is not None)
 
-                targets = resolve_targets(
-                    profile_filter=args.profile,
-                    force_system=args.system,
-                    lang=lang,
-                )
-                results = _fetch_with_spinner(
-                    executable,
-                    targets,
-                    proxy=args.proxy,
-                    direct=args.direct,
-                    interactive=interactive,
-                    include_credits=include_credits,
-                    lang=lang,
-                    show_spinner=show_spinner,
-                    cancel_event=term_state.cancel_event,
-                )
+                next_refresh = time.monotonic() + interval if interval is not None else None
+                try:
+                    targets = resolve_targets(
+                        profile_filter=args.profile,
+                        force_system=args.system,
+                        lang=lang,
+                    )
+                    if previous_targets and list(map(_target_identity, targets)) != list(
+                        map(_target_identity, previous_targets)
+                    ):
+                        raise ValueError(t("watch_targets_changed", lang))
+                except (ValueError, OSError) as error:
+                    if not previous_targets:
+                        raise
+                    message = _safe_os_error_message(error, lang) if isinstance(error, OSError) else str(error)
+                    results = [
+                        TargetResult(profile, error=message, error_code="profile_config")
+                        for profile in previous_targets
+                    ]
+                else:
+                    previous_targets = targets
+                    results = _fetch_with_spinner(
+                        executable,
+                        targets,
+                        proxy=args.proxy,
+                        direct=args.direct,
+                        interactive=interactive,
+                        include_credits=include_credits,
+                        lang=lang,
+                        show_spinner=show_spinner,
+                        cancel_event=term_state,
+                    )
 
-                if term_state.signum is not None:
-                    return 128 + term_state.signum
+                if term_state.is_set():
+                    return term_state.exit_code(watching=interval is not None)
 
                 if len(results) == 1 and not results[0].ok:
                     if args.json and interval is not None:
@@ -686,25 +723,18 @@ def main(argv: list[str] | None = None) -> int:
                     if interval is None:
                         return 1 if has_error else 0
 
-                if term_state.cancel_event.wait(interval):
-                    if term_state.signum is not None:
-                        return 128 + term_state.signum
-                    return 0
+                assert next_refresh is not None
+                if term_state.wait(next_refresh - time.monotonic()):
+                    return term_state.exit_code(watching=True)
         except BrokenPipeError:
             _silence_broken_stdout()
             return 0
-        except QueryCancelled:
+        except (QueryCancelled, KeyboardInterrupt):
             terminate_active_processes()
-            if term_state.signum is not None:
-                return 128 + term_state.signum
-            return 0 if interval is not None else 130
+            return term_state.exit_code(watching=interval is not None)
         except (QueryError, ValueError, OSError) as error:
-            if term_state.signum is not None:
-                return 128 + term_state.signum
+            if term_state.is_set():
+                return term_state.exit_code(watching=interval is not None)
             msg = _safe_os_error_message(error, lang) if isinstance(error, OSError) else str(error)
             _safe_print(f"agq: {msg}", stream=sys.stderr)
             return 1
-        except KeyboardInterrupt:
-            term_state.cancel_event.set()
-            terminate_active_processes()
-            return 0 if interval is not None else 130

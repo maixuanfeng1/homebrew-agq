@@ -35,5 +35,6 @@ class Agq < Formula
   test do
     ENV["PYTHONSAFEPATH"] = "1"
     assert_equal "agq #{version}", shell_output("#{bin}/agq --version").strip
+    assert_match "--system", shell_output("#{bin}/agq --help")
   end
 end

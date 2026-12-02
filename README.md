@@ -47,6 +47,10 @@ agq --print-mode          # Query via agy print mode / 使用非交互模式
 
 `--watch` 默认每 300 秒刷新（最小 60 秒，最大 86400 秒）。与 `--json` 一起使用时，每次刷新输出一行 ASCII 安全 JSON（单账号单次失败也会输出包含 `error` 字段的 JSON 记录）。单账号输出 `{"usage": ..., "credits": ...}`，多账号输出 `{"accounts": [...]}`。
 
+Watch mode reports configuration errors each refresh and resumes when the original targets are available again. Restart it to switch accounts after a configuration change.
+
+监控期间如果无法读取配置，会在刷新时报告错误，原查询账号恢复后会继续查询。修改配置后若要切换账号，请重新启动监控。
+
 ## Language detection / 语言自动切换
 
 `agq` automatically chooses Chinese (`zh`) or English (`en`) in this order:
@@ -84,6 +88,10 @@ With no extra setup (and no T3 Code isolated profiles present), `agq` queries yo
 - **T3 Code isolated instances / T3 Code 隔离实例自动发现**: if you run multiple Antigravity provider instances in T3 Code with file token storage (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`), `agq` automatically discovers enabled instances from `~/.t3/userdata/settings.json` that have isolated OAuth token files. For each isolated query, `agq` reads the source token file (also reading its `id_token_email` for display), copies it into a temporary private staging directory (`0700` dir / `0600` file on POSIX; user-private `%LOCALAPPDATA%\agq\tmp` with restricted ACL on Windows), and deletes the temporary directory immediately after the query without modifying your live T3 Code data. Set `AGQ_NO_T3=1` or pass `--system` to opt out.
 
   如果你在 T3 Code 中为多个 Antigravity 实例开启了文件凭证隔离（`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`），`agq` 会自动读取 `~/.t3/userdata/settings.json` 发现已启用的隔离实例；查询时会只读复制源 OAuth 凭证（并读取 `id_token_email` 用于展示）到一个临时私有目录（POSIX 为 `0700`/`0600` 权限，Windows 使用当前用户私有目录并收紧 ACL），查询结束立即删除，不修改 T3 Code 正在运行的目录。可通过 `AGQ_NO_T3=1` 或 `--system` 关闭。
+
+  T3 credential paths must stay within the instance layout. Windows requires a verified private ACL before copying a credential into staging.
+
+  T3 凭证路径必须位于实例规定的目录内。Windows 会先验证临时目录的私有 ACL，再复制凭证。
 
 ## Platform and network / 平台与网络
 

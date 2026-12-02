@@ -3,8 +3,6 @@ name: macOS Verification
 on:
   push:
     branches: [main]
-    tags:
-      - "v*"
   workflow_dispatch:
 
 concurrency:
@@ -27,3 +25,16 @@ jobs:
         run: python -W default -m unittest discover -s tests -v
       - name: Check Formula syntax
         run: ruby -c Formula/agq.rb
+      - name: Install and smoke-test the Homebrew Formula
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew tap-new --no-git agq-ci/smoke
+          tap="$(brew --repository agq-ci/smoke)"
+          mkdir -p "$tap/Formula"
+          cp Formula/agq.rb "$tap/Formula/agq.rb"
+          if brew commands --quiet | grep -x trust >/dev/null; then
+            brew trust --formula agq-ci/smoke/agq
+          fi
+          brew install agq-ci/smoke/agq
+          brew test agq-ci/smoke/agq
