@@ -29,6 +29,7 @@ from agq.i18n import (
 )
 from agq.profiles import (
     Profile,
+    _read_regular_file_bytes,
     discover_config_profiles,
     discover_profiles,
     discover_t3_profiles,
@@ -99,6 +100,9 @@ class I18nTest(unittest.TestCase):
         self.assertEqual(_normalize_lang("zh_CN:en_US"), "zh")
         self.assertEqual(_normalize_lang("C:zh_CN"), "zh")
         self.assertIsNone(_normalize_lang("C.UTF-8"))
+        with patch.dict(os.environ, {"LANGUAGE": "ja_JP:zh_CN", "LANG": "en_US"}, clear=True):
+            self.assertEqual(detect_language("auto"), "zh")
+        self.assertEqual(_parse_macos_apple_languages('("ja-JP", "zh-Hans-CN")'), "zh")
 
     def test_reset_label_formats_english_chinese_and_under_one_minute(self):
         now = datetime(2026, 12, 1, 10, 0, tzinfo=timezone.utc)
@@ -112,7 +116,7 @@ class I18nTest(unittest.TestCase):
 
 
 class ProfilesTest(unittest.TestCase):
-    def test_discover_config_profiles_relative_path_and_email_hint(self):
+    def test_discover_config_profiles_resolves_paths_without_reading_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tok_dir = root / "tokens"
@@ -129,9 +133,12 @@ class ProfilesTest(unittest.TestCase):
                 ]
             }))
 
-            profiles = discover_config_profiles(cfg)
+            with patch("agq.profiles._read_regular_file_bytes", wraps=_read_regular_file_bytes) as read:
+                profiles = discover_config_profiles(cfg)
+            read.assert_called_once_with(cfg, trusted_root=None)
             self.assertEqual([p.name for p in profiles], ["work", "missing"])
-            self.assertEqual(profiles[0].account_hint, "alice@example.invalid")
+            self.assertEqual(profiles[0].token_path, token_a)
+            self.assertIsNone(profiles[0].account_hint)
             self.assertFalse(profiles[0].missing_token)
             self.assertTrue(profiles[1].missing_token)
             self.assertEqual(read_token_email(token_a), "alice@example.invalid")
@@ -143,6 +150,16 @@ class ProfilesTest(unittest.TestCase):
             with patch.dict(os.environ, {"AGQ_CONFIG": str(bad), "AGQ_NO_T3": "1"}):
                 with self.assertRaises(ValueError):
                     resolve_targets(lang="en")
+                bad.write_text('{"profiles":[{"name":"work","token_flie":"missing"}]}')
+                with self.assertRaisesRegex(ValueError, "entry 1"):
+                    resolve_targets(lang="en")
+
+    def test_invalid_t3_settings_raise_instead_of_silent_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "settings.json").write_text('{"providerInstances":[]}')
+            with self.assertRaisesRegex(ValueError, "T3 Code settings"):
+                resolve_targets(config_path=root / "missing.json", t3_userdata=root)
 
     def test_discover_t3_profiles_disambiguates_duplicate_names_and_blocks_symlink_escape(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -182,8 +199,10 @@ class ProfilesTest(unittest.TestCase):
             self.assertIn("work (antigravity_2)", names)
             if os.name != "nt":
                 escaped = next(p for p in profiles if p.instance_id == "antigravity_3")
-                self.assertTrue(escaped.missing_token)
-                self.assertIsNone(escaped.token_path)
+                self.assertEqual(escaped.source, "t3")
+                with self.assertRaises(OSError):
+                    with staged_profile_env(escaped.token_path, trusted_root=escaped.trusted_root):
+                        self.fail("Should not stage an escaped token")
 
             resolved = resolve_targets(
                 profile_filter="antigravity_2",
@@ -192,6 +211,41 @@ class ProfilesTest(unittest.TestCase):
             )
             self.assertEqual(len(resolved), 1)
             self.assertEqual(resolved[0].instance_id, "antigravity_2")
+
+    def test_t3_instance_id_is_resolved_before_config_name_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "settings.json").write_text(json.dumps({"providerInstances": {
+                "antigravity_2": {"driver": "antigravity", "enabled": True, "displayName": "Work"}
+            }}))
+            cfg = root / "profiles.json"
+            cfg.write_text('{"profiles":[{"name":"Work","token_file":"token"}]}')
+            self.assertEqual(resolve_targets(
+                profile_filter="antigravity_2", config_path=cfg, t3_userdata=root
+            )[0].source, "t3")
+            self.assertEqual(resolve_targets(
+                profile_filter="Work", config_path=cfg, t3_userdata=root
+            )[0].source, "config")
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink test")
+    def test_t3_checks_directory_components_at_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "settings.json").write_text(json.dumps({"providerInstances": {
+                "antigravity": {"driver": "antigravity", "enabled": True}
+            }}))
+            instance = root / "providers" / "antigravity" / hashlib.sha256(b"antigravity").hexdigest()
+            token = instance / "antigravity-acp" / "antigravity-oauth-token"
+            token.parent.mkdir(parents=True)
+            token.write_text('{"id_token_email":"one@example.invalid"}')
+            profile, = discover_t3_profiles(root)
+            redirected = instance.rename(root / "redirected")
+            instance.symlink_to(redirected, target_is_directory=True)
+            with self.assertRaises(OSError):
+                with staged_profile_env(profile.token_path, trusted_root=profile.trusted_root):
+                    self.fail("Should not stage credentials through an instance symlink")
+            target, = resolve_targets(config_path=root / "missing.json", t3_userdata=root)
+            self.assertEqual(target.source, "t3")
 
     def test_explicit_profile_finds_unready_t3_instance(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -402,7 +456,7 @@ class CliMultiAccountAndI18nTest(unittest.TestCase):
         with patch("agq.cli.find_agy", return_value="/usr/bin/agy"), \
              patch("agq.cli.resolve_targets", return_value=[p1]), \
              patch("agq.cli.query", side_effect=QueryError("network down")), \
-             patch("threading.Event.wait", side_effect=KeyboardInterrupt), \
+             patch("agq.cli._TerminationState.wait", side_effect=KeyboardInterrupt), \
              redirect_stdout(out), redirect_stderr(err):
             code = main(["--watch", "60", "--json", "--lang", "en"])
 
@@ -411,6 +465,23 @@ class CliMultiAccountAndI18nTest(unittest.TestCase):
         self.assertIsNone(line["usage"])
         self.assertEqual(line["error"], "network down")
         self.assertEqual(line["error_code"], "query_error")
+
+    def test_watch_does_not_switch_accounts_and_recovers_when_settings_return(self):
+        profile = Profile(name="work", source="config")
+        out = io.StringIO()
+        with patch("agq.cli.find_agy", return_value="agy"), \
+             patch("agq.cli.resolve_targets", side_effect=[
+                 [profile], ValueError("bad settings"), [Profile(name=None, source="system")], [profile],
+             ]), \
+             patch("agq.cli.query", return_value=(self._sample_usage("work@example.invalid"), None)) as query, \
+             patch("agq.cli._TerminationState.wait", side_effect=[False, False, False, True]), \
+             redirect_stdout(out):
+            self.assertEqual(main(["--watch", "--json", "--lang", "en"]), 0)
+        first, invalid, changed, recovered = map(json.loads, out.getvalue().splitlines())
+        self.assertEqual(first, recovered)
+        self.assertEqual(invalid["error"], "bad settings")
+        self.assertEqual(changed["error_code"], "profile_config")
+        self.assertEqual(query.call_count, 2)
 
     def test_unknown_profile_returns_localized_error(self):
         err = io.StringIO()
@@ -516,6 +587,7 @@ class CliMultiAccountAndI18nTest(unittest.TestCase):
                 child_pids = [int(f.name) for f in pids_dir.iterdir()]
                 p.send_signal(signal.SIGTERM)
                 rc = p.wait(timeout=5)
+            self.assertEqual(len(child_pids), 2, "Both workers must start before SIGTERM")
             self.assertEqual(rc, 128 + signal.SIGTERM)
             time.sleep(0.1)
             for pid in child_pids:

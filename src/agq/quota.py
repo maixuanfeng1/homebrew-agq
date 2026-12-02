@@ -42,7 +42,11 @@ _STATUS_BAR = re.compile(
     r"(?:\?\s+for\s+shortcuts|\bshift\+tab\b|\bpress\s+esc\b|\besc\s+to\s+close\b)",
     re.IGNORECASE,
 )
-_PERCENTAGE = re.compile(r"(?<![\w.+-])(\d+(?:\.\d+)?)\s*%(?!\w)")
+_BAR_CHARS = r"\u2500-\u259f■□▪▫●○#=+\-"
+_PERCENTAGE = re.compile(
+    rf"(?:(?:\[[{_BAR_CHARS} ]+\]|[{_BAR_CHARS}]{{2,}})\s+)?"
+    r"([0-9]{1,3}(?:[.,][0-9]{1,12})?)\s*%"
+)
 _DISABLED_STATUS = re.compile(
     r"^(?:status:\s*)?(?:quota\s+)?(paused|disabled|unavailable|suspended)(?:\s*[(.].*)?$",
     re.IGNORECASE,
@@ -115,7 +119,9 @@ class TerminalScreen:
         nums: list[int] = []
         if clean_params:
             for part in clean_params.split(";"):
-                nums.append(int(part) if part.isdigit() else 0)
+                if len(part) > 6:
+                    return
+                nums.append(int(part) if part.isascii() and part.isdigit() else 0)
         first = nums[0] if nums else 0
         if final in ("H", "f"):
             target_row = max(1, nums[0] if len(nums) >= 1 and nums[0] else 1) - 1
@@ -326,7 +332,7 @@ def _reset_from_text(duration: str, now: datetime) -> str | None:
         return None
     units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
     matches = _DURATION_TOKEN.findall(duration)
-    if not matches:
+    if not matches or any(len(number) > 10 for number, _ in matches):
         return None
     seconds = sum(int(number) * units[unit.lower()] for number, unit in matches)
     if seconds > _MAX_RESET_SECONDS:
@@ -386,7 +392,8 @@ def usage_from_panel(
             window = _normalize_window(match[1])
             bucket = Window(name=_label(line), window=window)
             group.buckets.append(bucket)
-            _read_window_line(bucket, line[match.end():].lstrip(" :-\t"), now)
+            remainder = re.sub(r"^\s*Remaining\b", "", line[match.end():], flags=re.IGNORECASE)
+            _read_window_line(bucket, remainder.lstrip(" :\t"), now)
         elif index + 1 < len(lines) and lines[index + 1].startswith(_DESCRIPTION):
             group = Group(_label(line))
             groups.append(group)
@@ -402,8 +409,8 @@ def _read_window_line(bucket: Window, line: str, now: datetime) -> None:
     if not line:
         return
     if bucket.remaining_fraction is None and not bucket.disabled:
-        if match := _PERCENTAGE.search(line):
-            percent = float(match[1])
+        if match := _PERCENTAGE.fullmatch(line):
+            percent = float(match[1].replace(",", "."))
             if percent <= 100:
                 bucket.remaining_fraction = percent / 100
         elif _DISABLED_STATUS.fullmatch(line):

@@ -100,6 +100,26 @@ class QuotaPanelTest(unittest.TestCase):
         self.assertEqual(short.remaining_fraction, 0.8)
         self.assertFalse(short.disabled)
 
+    def test_only_complete_quota_fields_supply_percentages(self):
+        panel = (
+            "Models & Quota\n"
+            "Weekly Limit Remaining\n"
+            "Loading 80%\n"
+            "Refreshes in 1h to 100%\n"
+            "Five Hour Limit Remaining: 12,5%\n"
+            "Monthly Limit Remaining\n"
+            "━━━━░░░ 55%\n"
+            "Daily Limit Remaining: -5%\n"
+            "Hourly Limit Remaining\n"
+            "[    ] 100.00%\n"
+        )
+        weekly, short, monthly, daily, hourly = usage_from_panel(panel).groups[0].buckets
+        self.assertIsNone(weekly.remaining_fraction)
+        self.assertEqual(short.remaining_fraction, 0.125)
+        self.assertEqual(monthly.remaining_fraction, 0.55)
+        self.assertIsNone(daily.remaining_fraction)
+        self.assertEqual(hourly.remaining_fraction, 1.0)
+
     def test_credit_zero_disabled_and_unavailable(self):
         self.assertEqual(credits_from_panel("Remaining AI Credits: 0").remaining_credits, 0)
         self.assertEqual(credits_from_panel("Remaining AI Credits: 1,234.5").remaining_credits, 1234.5)
@@ -136,6 +156,10 @@ class QuotaPanelTest(unittest.TestCase):
         self.assertIsNone(weekly.reset_time)
         self.assertEqual(short.remaining_fraction, 0.25)
         self.assertIsNone(short.reset_time)
+        too_long = "9" * 5000
+        panel = f"Models & Quota\nWeekly Limit Remaining: 50%\nRefreshes in {too_long}d\n"
+        self.assertIsNone(usage_from_panel(panel).groups[0].buckets[0].reset_time)
+        self.assertEqual(clean_terminal(f"\x1b[{too_long}Cok"), "ok")
 
         self.assertIsNone(iso_reset_time("0001-01-01T00:00:00+01:00"))
         json_usage = usage_from_json({
@@ -315,6 +339,27 @@ class PrintModeTest(unittest.TestCase):
         self.assertEqual(args[0][-4:], ["-p", "/usage", "--output-format", "json"])
         self.assertIs(json.loads(args[0][2])["disableSlashCommands"], False)
         self.assertEqual(args[1], workspace)
+        self.assertLess(run.call_args_list[1].kwargs["timeout"], run.call_args_list[0].kwargs["timeout"])
+
+    @patch("agq.agy._run_print_subprocess")
+    def test_oversized_numeric_field_does_not_discard_other_quota_fields(self, run):
+        usage = {
+            "status": "OK", "command": {"name": "/usage", "data": {"groups": [{
+                "buckets": [
+                    {"window": "5h", "remaining_fraction": "OVERSIZED"},
+                    {"window": "weekly", "remaining_fraction": 0.4},
+                ],
+            }]}},
+        }
+        run.side_effect = [
+            (0, json.dumps(usage).replace('"OVERSIZED"', "9" * 5000), ""),
+            (0, "{bad JSON", ""),
+        ]
+        result, credits = query("agy", Path("/tmp"), {}, interactive=False, include_credits=True)
+        short, weekly = result.groups[0].buckets
+        self.assertIsNone(short.remaining_fraction)
+        self.assertEqual(weekly.remaining_fraction, 0.4)
+        self.assertIsNone(credits)
 
     @patch("agq.agy._run_print_subprocess")
     def test_model_response_is_rejected(self, run):
@@ -493,6 +538,24 @@ class LivePtyAndProcessGroupTest(unittest.TestCase):
             self.assertEqual(returncode, 128 + signal.SIGTERM)
             time.sleep(0.1)
             self.assertFalse(_pid_alive(agy_pid))
+
+    def test_sigint_between_spawn_and_registration_still_reaps_child(self):
+        spawn = subprocess.Popen
+        children = []
+
+        def spawn_and_signal(*args, **kwargs):
+            process = spawn([sys.executable, "-c", "import time; time.sleep(30)"], **kwargs)
+            children.append(process)
+            os.kill(os.getpid(), signal.SIGINT)
+            return process
+
+        with patch("agq.cli.find_agy", return_value="agy"), \
+             patch("agq.agy.subprocess.Popen", side_effect=spawn_and_signal):
+            self.assertEqual(cli_main(["--system", "--print-mode"]), 130)
+        child, = children
+        self.assertIsNotNone(child.poll())
+        self.assertTrue(child.stdout.closed)
+        self.assertTrue(child.stderr.closed)
 
     def test_pty_session_kills_sigterm_ignoring_descendant_even_after_leader_exits(self):
         with tempfile.TemporaryDirectory() as root:
