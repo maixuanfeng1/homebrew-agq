@@ -132,6 +132,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "credits_unavailable": "Unavailable",
         "credits_not_enabled": "Not enabled",
         "watch_footer": "Refresh every {interval}s   Ctrl+C to quit",
+        "update_available": (
+            "agq v{latest} is available (installed v{current}).\n"
+            "{url}\n"
+            "For Homebrew, run brew update && brew upgrade maixuanfeng1/agq/agq"
+        ),
         "spinner_single": "Querying Antigravity quota via official agy CLI...",
         "spinner_multi": "Querying {count} accounts in parallel ({names})...",
         "resets_soon": "Resets soon ({clock})",
@@ -185,6 +190,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "credits_unavailable": "不可用",
         "credits_not_enabled": "未启用",
         "watch_footer": "每 {interval} 秒自动刷新 · 按 Ctrl+C 退出",
+        "update_available": (
+            "发现 agq 新版 v{latest}，当前为 v{current}。\n"
+            "{url}\n"
+            "Homebrew 用户可运行 brew update && brew upgrade maixuanfeng1/agq/agq"
+        ),
         "spinner_single": "正在通过官方 agy CLI 查询实时额度...",
         "spinner_multi": "正在并发查询 {count} 个账号实时额度 ({names})...",
         "resets_soon": "即将重置 ({clock})",

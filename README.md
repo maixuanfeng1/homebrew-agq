@@ -51,6 +51,12 @@ Watch mode reports configuration errors each refresh and resumes when the origin
 
 监控期间如果无法读取配置，会在刷新时报告错误，原查询账号恢复后会继续查询。修改配置后若要切换账号，请重新启动监控。
 
+### Update notifications / 更新提醒
+
+When you run the terminal dashboard, `agq` checks GitHub for a newer stable release in the background. When it finds one, it shows the release link and a Homebrew upgrade command once per run. Upgrades are manual. Successful checks are cached for 24 hours. Set `AGQ_NO_UPDATE_CHECK=1` to disable the check. JSON mode and redirected output skip it automatically.
+
+在终端查询时，`agq` 会在后台检查 GitHub 上是否有更新的正式版。发现新版时，每次运行最多提示一次，并显示发布页和 Homebrew 升级命令。升级由用户手动执行。检查成功后缓存 24 小时。设置 `AGQ_NO_UPDATE_CHECK=1` 可关闭检查，JSON 模式和重定向输出时会自动跳过。
+
 ## Language detection / 语言自动切换
 
 `agq` automatically chooses Chinese (`zh`) or English (`en`) in this order:
@@ -97,7 +103,7 @@ With no extra setup (and no T3 Code isolated profiles present), `agq` queries yo
 
 - **macOS and Linux** use the official interactive quota panel by default. Terminal panel parsing has been tested with `agy 1.5.21` on macOS. Use `--print-mode` to query the official headless output.
 - **Windows** defaults to print mode. Native Windows querying has yet to be verified. Print mode requires `agy` to return a JSON result for its built-in command.
-- `agq` passes the current environment to `agy`. Use `--proxy URL` to set a proxy for the child process or `--direct` to clear its HTTP, HTTPS, general, gRPC, and SOCKS proxy environment variables. If your proxy URL contains credentials, prefer setting `HTTPS_PROXY` in the environment instead of `--proxy` so credentials do not appear in process arguments.
+- `agq` passes the current environment to `agy`. Use `--proxy URL` to set a proxy for `agy` and the update check. `--direct` clears the HTTP, HTTPS, general, gRPC, and SOCKS proxy environment variables for `agy` and makes the update check connect directly. If your proxy URL contains credentials, prefer setting `HTTPS_PROXY` in the environment instead of `--proxy` so credentials do not appear in process arguments.
 
 ## License / 许可证
 
