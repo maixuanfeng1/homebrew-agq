@@ -19,6 +19,7 @@ from .agy import Cancellation, QueryCancelled, QueryError, agy_environment, find
 from .i18n import detect_language, format_reset_label, t
 from .profiles import Profile, resolve_targets, sanitize_label, staged_profile_env
 from .quota import Credits, Usage, Window, iso_reset_time
+from .updates import RELEASE_VERSION_URL, UpdateCheck
 
 WINDOW_ORDER = {"5h": 0, "weekly": 1}
 _MAX_WATCH_SECONDS = 86400
@@ -628,9 +629,13 @@ def main(argv: list[str] | None = None) -> int:
     network.add_argument(
         "--proxy",
         metavar="URL",
-        help="pass an HTTP(S) proxy to agy (existing NO_PROXY still applies)",
+        help="use an HTTP(S) proxy for agy and update checks (NO_PROXY still applies)",
     )
-    network.add_argument("--direct", action="store_true", help="clear proxy environment variables for agy")
+    network.add_argument(
+        "--direct",
+        action="store_true",
+        help="clear agy's proxy environment and bypass proxies for update checks",
+    )
     args = parser.parse_args(argv)
 
     lang = detect_language(args.lang)
@@ -651,6 +656,9 @@ def main(argv: list[str] | None = None) -> int:
     with _handle_termination_signals() as term_state:
         try:
             executable = find_agy(lang=lang)
+            update_check = None
+            if not args.json and sys.stdout.isatty() and os.environ.get("AGQ_NO_UPDATE_CHECK") != "1":
+                update_check = UpdateCheck(__version__, proxy=args.proxy, direct=args.direct)
             previous_targets: list[Profile] = []
             while True:
                 if term_state.is_set():
@@ -692,37 +700,45 @@ def main(argv: list[str] | None = None) -> int:
                 if term_state.is_set():
                     return term_state.exit_code(watching=interval is not None)
 
-                if len(results) == 1 and not results[0].ok:
-                    if args.json and interval is not None:
-                        payload = _to_json_payload(results)
-                        print(json.dumps(payload, ensure_ascii=True), flush=True)
-                    else:
-                        _safe_print(f"agq: {results[0].error}", stream=sys.stderr)
-                    if interval is None:
-                        return 1
+                single_error = len(results) == 1 and not results[0].ok
+                if single_error and (not args.json or interval is None):
+                    _safe_print(f"agq: {results[0].error}", stream=sys.stderr)
+                elif args.json:
+                    print(
+                        json.dumps(_to_json_payload(results), ensure_ascii=True, indent=2 if interval is None else None),
+                        flush=True,
+                    )
                 else:
-                    has_error = any(not res.ok for res in results)
-                    if args.json:
-                        payload = _to_json_payload(results)
-                        print(
-                            json.dumps(payload, ensure_ascii=True, indent=2 if interval is None else None),
-                            flush=True,
-                        )
-                    else:
-                        if interval is not None and sys.stdout.isatty() and os.name != "nt":
-                            sys.stdout.write("\033[2J\033[H")
-                        _safe_print(
-                            _render_results_dashboard(
-                                results,
-                                include_credits=include_credits,
-                                interval=interval,
-                                lang=lang,
-                            ),
-                            flush=True,
-                        )
-                    if interval is None:
-                        return 1 if has_error else 0
+                    if interval is not None and sys.stdout.isatty() and os.name != "nt":
+                        sys.stdout.write("\033[2J\033[H")
+                    _safe_print(
+                        _render_results_dashboard(
+                            results,
+                            include_credits=include_credits,
+                            interval=interval,
+                            lang=lang,
+                        ),
+                        flush=True,
+                    )
 
+                if update_check is not None:
+                    finished, new_version = update_check.result()
+                    if term_state.is_set():
+                        return term_state.exit_code(watching=interval is not None)
+                    if finished:
+                        update_check = None
+                    if new_version is not None:
+                        _safe_print(
+                            t(
+                                "update_available", lang, current=__version__, latest=new_version,
+                                url=f"{RELEASE_VERSION_URL}{new_version}",
+                            ),
+                            stream=sys.stderr,
+                            flush=True,
+                        )
+
+                if interval is None:
+                    return int(any(not res.ok for res in results))
                 assert next_refresh is not None
                 if term_state.wait(next_refresh - time.monotonic()):
                     return term_state.exit_code(watching=True)
