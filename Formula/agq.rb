@@ -3,8 +3,8 @@ class Agq < Formula
   homepage "https://github.com/maixuanfeng1/homebrew-agq"
   url "https://github.com/maixuanfeng1/homebrew-agq.git",
       using:    :git,
-      tag:      "v0.2.1",
-      revision: "c7937d26bc456202aefcb93a2d2f24b2ab1f2b06"
+      tag:      "v0.2.2",
+      revision: "3d547613600f6ed74a8ce6a77e25441ede2c6df7"
   license "MIT"
 
   depends_on "python@3.15"
