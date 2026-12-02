@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,7 +21,7 @@ from agq.profiles import discover_t3_profiles, staged_profile_env
 @unittest.skipUnless(os.name == "nt", "native Windows tests")
 class WindowsTest(unittest.TestCase):
     def test_print_mode_reads_a_privately_staged_token(self):
-        from agq._windows import _current_user_sid
+        from agq._windows import _close, _open_checked, _read_owner_and_dacl
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -41,16 +42,17 @@ class WindowsTest(unittest.TestCase):
                 self.assertEqual(data["account"], "windows@example.invalid")
                 staging = Path(staged_env["HOME"])
                 staged_token = Path(env["GEMINI_HOME"]) / "antigravity-cli" / "antigravity-oauth-token"
-                powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-                acl = subprocess.check_output(
-                    [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
-                     "(Get-Acl -LiteralPath $env:AGQ_TEST_TOKEN).GetSecurityDescriptorSddlForm('Access')"],
-                    env={**os.environ, "AGQ_TEST_TOKEN": str(staged_token)},
-                    text=True,
-                    timeout=15,
-                ).strip()
-                # The staged token inherits a single full-access ACE for the current user.
-                self.assertEqual(re.findall(r"\(([^()]*)\)", acl), [f"A;ID;FA;;;{_current_user_sid()}"])
+                with ExitStack() as handles:
+                    directory = _open_checked(staging, directory=True, read_acl=True)
+                    handles.callback(_close, directory)
+                    file = _open_checked(staged_token, directory=False, read_acl=True)
+                    handles.callback(_close, file)
+                    private_acl = _read_owner_and_dacl(directory)
+                    token_acl = _read_owner_and_dacl(file)
+                # The directory is owned by the current user. Its token may have a different
+                # default owner, but must inherit only the current user's full-access entry.
+                user_sid = private_acl.removeprefix("O:").split("D:", 1)[0]
+                self.assertEqual(re.findall(r"\(([^()]*)\)", token_acl), [f"A;ID;FA;;;{user_sid}"])
             self.assertFalse(staging.exists())
 
     def test_acl_failure_prevents_credential_write(self):

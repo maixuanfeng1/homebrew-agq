@@ -128,7 +128,7 @@ def _owner_and_dacl_string(descriptor) -> str:
         _free(ct.cast(output, w.HLOCAL))
 
 
-def _verify_private_directory(handle: int, expected: str) -> None:
+def _read_owner_and_dacl(handle: int) -> str:
     get_security = _bind(
         _advapi, "GetSecurityInfo", w.DWORD, w.HANDLE, ct.c_int, w.DWORD,
         w.LPVOID, w.LPVOID, w.LPVOID, w.LPVOID, ct.POINTER(w.LPVOID),
@@ -138,11 +138,15 @@ def _verify_private_directory(handle: int, expected: str) -> None:
     if error:
         raise ct.WinError(error)
     try:
-        actual = _owner_and_dacl_string(descriptor).replace("D:PAI(", "D:P(", 1)
-        if actual != expected:
-            raise OSError("Credential staging directory does not have the required private ACL")
+        return _owner_and_dacl_string(descriptor)
     finally:
         _free(descriptor)
+
+
+def _verify_private_directory(handle: int, expected: str) -> None:
+    actual = _read_owner_and_dacl(handle).replace("D:PAI(", "D:P(", 1)
+    if actual != expected:
+        raise OSError("Credential staging directory does not have the required private ACL")
 
 
 @contextmanager
