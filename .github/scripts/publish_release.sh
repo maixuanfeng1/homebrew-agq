@@ -14,6 +14,12 @@ state=$(release_state)
 if [[ -z $state ]]; then
     gh release create "$tag" --repo "$repo" --verify-tag --draft --title "agq $tag" --generate-notes
     state=$(release_state)
+    # A new draft can take a few seconds to appear in the release list.
+    for delay in 1 2 4 8; do
+        [[ -z $state ]] || break
+        sleep "$delay"
+        state=$(release_state)
+    done
 fi
 IFS=$'\t' read -r release_id draft <<< "$state"
 if [[ ! $release_id =~ ^[0-9]+$ || $state == *$'\n'* ]]; then
