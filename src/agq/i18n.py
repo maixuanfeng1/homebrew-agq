@@ -135,7 +135,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "update_available": (
             "agq v{latest} is available (installed v{current}).\n"
             "{url}\n"
-            "For Homebrew, run brew update && brew upgrade maixuanfeng1/agq/agq"
+            "For Homebrew, run brew update && brew upgrade qhsailing/agq/agq"
         ),
         "spinner_single": "Querying Antigravity quota via official agy CLI...",
         "spinner_multi": "Querying {count} accounts in parallel ({names})...",
@@ -193,7 +193,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "update_available": (
             "发现 agq 新版 v{latest}，当前为 v{current}。\n"
             "{url}\n"
-            "Homebrew 用户可运行 brew update && brew upgrade maixuanfeng1/agq/agq"
+            "Homebrew 用户可运行 brew update && brew upgrade qhsailing/agq/agq"
         ),
         "spinner_single": "正在通过官方 agy CLI 查询实时额度...",
         "spinner_multi": "正在并发查询 {count} 个账号实时额度 ({names})...",

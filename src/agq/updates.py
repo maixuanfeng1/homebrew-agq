@@ -14,7 +14,7 @@ from urllib.error import HTTPError
 from urllib.parse import urljoin
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-_RELEASES_URL = "https://github.com/maixuanfeng1/homebrew-agq/releases"
+_RELEASES_URL = "https://github.com/qhsailing/homebrew-agq/releases"
 RELEASE_VERSION_URL = f"{_RELEASES_URL}/tag/v"
 _VERSION = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 _CACHE_TTL = 24 * 60 * 60

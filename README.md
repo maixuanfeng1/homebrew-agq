@@ -9,7 +9,7 @@ Check model quotas, reset times, and AI Credits for your Google Antigravity CLI 
 ### Homebrew
 
 ```sh
-brew install maixuanfeng1/agq/agq
+brew install qhsailing/agq/agq
 ```
 
 Homebrew installs `agq` and its Python dependency. Install the official Antigravity CLI and sign in once before your first quota check, then run `agq`. [Antigravity CLI setup](https://antigravity.google/docs/getting-started?tab=cli)

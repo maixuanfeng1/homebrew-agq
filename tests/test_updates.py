@@ -19,9 +19,9 @@ class UpdateCheckTest(unittest.TestCase):
     def test_latest_release_uses_only_the_official_stable_redirect(self):
         for location, expected in (
             (f"{updates.RELEASE_VERSION_URL}0.10.0", "0.10.0"),
-            ("/maixuanfeng1/homebrew-agq/releases/tag/v0.10.0", "0.10.0"),
+            ("/qhsailing/homebrew-agq/releases/tag/v0.10.0", "0.10.0"),
             (f"{updates.RELEASE_VERSION_URL}0.10.0-rc.1", None),
-            ("https://example.invalid/maixuanfeng1/homebrew-agq/releases/tag/v0.10.0", None),
+            ("https://example.invalid/qhsailing/homebrew-agq/releases/tag/v0.10.0", None),
             ("https://github.com/another/repo/releases/tag/v0.10.0", None),
         ):
             with self.subTest(location=location), patch.object(updates, "build_opener") as build:
@@ -30,7 +30,7 @@ class UpdateCheckTest(unittest.TestCase):
                 self.assertEqual(updates._fetch_latest_version("http://proxy.invalid:8080", False), expected)
                 request = opener.open.call_args.args[0]
                 self.assertEqual(request.get_method(), "HEAD")
-                self.assertEqual(request.full_url, "https://github.com/maixuanfeng1/homebrew-agq/releases/latest")
+                self.assertEqual(request.full_url, "https://github.com/qhsailing/homebrew-agq/releases/latest")
                 self.assertEqual(build.call_args.args[0].proxies["https"], "http://proxy.invalid:8080")
                 opener.open.assert_called_once()
 
@@ -113,7 +113,7 @@ class UpdateNoticeCliTest(unittest.TestCase):
         self.assertNotIn(version, out)
         self.assertEqual(err.count(f"发现 agq 新版 v{version}，当前为 v{__version__}"), 1)
         self.assertIn(f"{updates.RELEASE_VERSION_URL}{version}", err)
-        self.assertIn("brew update && brew upgrade maixuanfeng1/agq/agq", err)
+        self.assertIn("brew update && brew upgrade qhsailing/agq/agq", err)
 
     def test_json_redirected_output_and_opt_out_do_not_start_the_check(self):
         for args, terminal, disabled in ((["--json"], True, "0"), ([], False, "0"), ([], True, "1")):
