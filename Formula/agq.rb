@@ -1,7 +1,7 @@
 class Agq < Formula
   desc "Check Google Antigravity model quotas from the terminal"
-  homepage "https://github.com/maixuanfeng1/homebrew-agq"
-  url "https://github.com/maixuanfeng1/homebrew-agq.git",
+  homepage "https://github.com/qhsailing/homebrew-agq"
+  url "https://github.com/qhsailing/homebrew-agq.git",
       using:    :git,
       tag:      "v0.2.2",
       revision: "3d547613600f6ed74a8ce6a77e25441ede2c6df7"
